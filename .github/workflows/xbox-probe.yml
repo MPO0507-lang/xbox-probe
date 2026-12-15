@@ -334,6 +334,9 @@ jobs:
             <ItemDefinitionGroup>
               <ClCompile>
                 <LanguageStandard>stdcpp17</LanguageStandard>
+                <PrecompiledHeader>NotUsing</PrecompiledHeader>
+<CompileAsWinRT>false</CompileAsWinRT>
+<ConformanceMode>true</ConformanceMode>
                 <ExceptionHandling>Sync</ExceptionHandling>
                 <WarningLevel>Level3</WarningLevel>
                 <Optimization>MaxSpeed</Optimization>
