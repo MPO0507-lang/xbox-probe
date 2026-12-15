@@ -44,7 +44,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = "1.0.$($env:GITHUB_RUN_NUMBER).0"
-          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VERSION=$ver" \vert{} Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           New-Item -ItemType Directory -Force src, layout\Assets, out | Out-Null
 
           @'
@@ -53,6 +53,7 @@ jobs:
           #include <dxgi1_6.h>
           #include <wrl/client.h>
           #include <winrt/Windows.Foundation.h>
+          #include <winrt/Windows.Foundation.Collections.h>
           #include <winrt/Windows.ApplicationModel.h>
           #include <winrt/Windows.ApplicationModel.Core.h>
           #include <winrt/Windows.UI.Core.h>
@@ -265,184 +266,4 @@ jobs:
                   for (unsigned long long i = 0; i < step; i += 4096) base[off + i] = 1;
                   L("commit e escrita ate %llu MB (uso do app %llu MB)", MB(off + step), MB(AppUsage()));
               }
-              VirtualFree(base, 0, MEM_RELEASE);
-          }
-
-          static void RunProbe() {
-              init_apartment();
-              try {
-                  std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
-                  _wfopen_s(&g_log, path.c_str(), L"w");
-              } catch (...) {}
-              L("=== Xbox probe ===");
-              ProbeSystem();
-              ProbeVirtual();
-              ProbeD3D12();
-              ProbeGamepad();
-              ProbeCommit();
-              L("=== fim ===");
-          }
-
-          struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
-              IFrameworkView CreateView() { return *this; }
-              void Initialize(CoreApplicationView const&) {}
-              void Load(hstring const&) {}
-              void Uninitialize() {}
-              void SetWindow(CoreWindow const&) {}
-              void Run() {
-                  CoreWindow window = CoreWindow::GetForCurrentThread();
-                  window.Activate();
-                  std::thread(RunProbe).detach();
-                  window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessUntilQuit);
-              }
-          };
-
-          int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-              CoreApplication::Run(make<App>());
-              return 0;
-          }
-          '@ | Set-Content -Path src\App.cpp -Encoding utf8NoBOM
-
-          @'
-          <?xml version="1.0" encoding="utf-8"?>
-          <Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-            <ItemGroup Label="ProjectConfigurations">
-              <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
-            </ItemGroup>
-            <PropertyGroup Label="Globals">
-              <ProjectGuid>{8E1D0B9A-5C3F-4F52-9B0A-1A2B3C4D5E6F}</ProjectGuid>
-              <Keyword>DirectXApp</Keyword>
-              <RootNamespace>Probe</RootNamespace>
-              <DefaultLanguage>en-US</DefaultLanguage>
-              <MinimumVisualStudioVersion>17.0</MinimumVisualStudioVersion>
-              <AppContainerApplication>true</AppContainerApplication>
-              <ApplicationType>Windows Store</ApplicationType>
-              <ApplicationTypeRevision>10.0</ApplicationTypeRevision>
-              <WindowsTargetPlatformMinVersion>10.0.17763.0</WindowsTargetPlatformMinVersion>
-            </PropertyGroup>
-            <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-            <PropertyGroup Label="Configuration">
-              <ConfigurationType>Application</ConfigurationType>
-              <PlatformToolset>v143</PlatformToolset>
-              <UseDebugLibraries>false</UseDebugLibraries>
-            </PropertyGroup>
-            <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
-            <PropertyGroup>
-              <AppxPackage>false</AppxPackage>
-              <GenerateAppxPackageOnBuild>false</GenerateAppxPackageOnBuild>
-            </PropertyGroup>
-            <ItemDefinitionGroup>
-              <ClCompile>
-                <LanguageStandard>stdcpp17</LanguageStandard>
-                <PrecompiledHeader>NotUsing</PrecompiledHeader>
-                <CompileAsWinRT>false</CompileAsWinRT>
-                <ConformanceMode>true</ConformanceMode>
-                <AdditionalIncludeDirectories>$(WindowsSdkDir)Include\$(WindowsTargetPlatformVersion)\cppwinrt;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-                <ExceptionHandling>Sync</ExceptionHandling>
-                <WarningLevel>Level3</WarningLevel>
-                <Optimization>MaxSpeed</Optimization>
-                <AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions>
-              </ClCompile>
-              <Link>
-                <AdditionalDependencies>d3d12.lib;dxgi.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
-                <GenerateWindowsMetadata>false</GenerateWindowsMetadata>
-              </Link>
-            </ItemDefinitionGroup>
-            <ItemGroup>
-              <ClCompile Include="src\App.cpp" />
-            </ItemGroup>
-            <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-          </Project>
-          '@ | Set-Content -Path Probe.vcxproj -Encoding utf8NoBOM
-
-          @'
-          <?xml version="1.0" encoding="utf-8"?>
-          <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
-                   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-                   IgnorableNamespaces="uap">
-            <Identity Name="LongshotXboxProbe" Publisher="CN=LongshotXbox" Version="__VERSION__" ProcessorArchitecture="x64" />
-            <Properties>
-              <DisplayName>Longshot Xbox Probe</DisplayName>
-              <PublisherDisplayName>LongshotXbox</PublisherDisplayName>
-              <Logo>Assets\StoreLogo.png</Logo>
-            </Properties>
-            <Dependencies>
-              <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.19041.0" />
-              <PackageDependency Name="Microsoft.VCLibs.140.00" MinVersion="14.0.24217.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
-            </Dependencies>
-            <Resources>
-              <Resource Language="en-us" />
-            </Resources>
-            <Applications>
-              <Application Id="App" Executable="Probe.exe" EntryPoint="Probe.App">
-                <uap:VisualElements DisplayName="Longshot Xbox Probe" Description="Mede o que o dev mode do Xbox permite"
-                                    BackgroundColor="#1f6f3c"
-                                    Square150x150Logo="Assets\Square150x150Logo.png"
-                                    Square44x44Logo="Assets\Square44x44Logo.png">
-                  <uap:SplashScreen Image="Assets\SplashScreen.png" />
-                </uap:VisualElements>
-              </Application>
-            </Applications>
-          </Package>
-          '@ | Set-Content -Path layout\AppxManifest.xml -Encoding utf8NoBOM
-
-          (Get-Content layout\AppxManifest.xml -Raw).Replace('__VERSION__', $ver) | Set-Content -Path layout\AppxManifest.xml -Encoding utf8NoBOM
-
-          # PNG de 1x1 usado para todos os icones (so para o pacote ser valido).
-          $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')
-          foreach ($n in 'StoreLogo.png','Square44x44Logo.png','Square150x150Logo.png','SplashScreen.png') {
-            [IO.File]::WriteAllBytes("layout\Assets\$n", $png)
-          }
-
-      - name: Certificado de assinatura
-        shell: pwsh
-        run: |
-          $pfx = "$PWD\signing.pfx"
-          if ($env:CERT_PFX_BASE64) {
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
-            $pw = $env:CERT_PASSWORD
-            "STABLE_CERT=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          } else {
-            Write-Warning "Segredos CERT_PFX_BASE64/CERT_PASSWORD ausentes: usando certificado temporario. Cada build tera uma assinatura diferente e o Xbox pode exigir desinstalar o app antigo."
-            $c = New-SelfSignedCertificate -Type Custom -Subject "CN=LongshotXbox" -KeyUsage DigitalSignature -FriendlyName "LongshotXbox" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
-            $pw = "temporario"
-            Export-PfxCertificate -Cert $c -FilePath $pfx -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
-            "STABLE_CERT=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
-          "PFX_PASSWORD=$pw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $pw)
-          Write-Host "Assunto do certificado: $($cert.Subject)"
-          if ($cert.Subject -ne "CN=LongshotXbox") { throw "O assunto do certificado precisa ser exatamente CN=LongshotXbox (e o Publisher do manifesto)." }
-          [IO.File]::WriteAllBytes("$PWD\out\LongshotXbox.cer", $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-
-      - name: Compilar
-        shell: pwsh
-        run: |
-          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
-                 Where-Object Name -match '^10\.0\.\d+\.0$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
-          Write-Host "Windows SDK: $sdk"
-          msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$sdk "/p:OutDir=$PWD\bin\"
-          if ($LASTEXITCODE -ne 0) { throw "msbuild falhou ($LASTEXITCODE)" }
-          Copy-Item bin\Probe.exe layout\Probe.exe
-
-      - name: Empacotar e assinar
-        shell: pwsh
-        run: |
-          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-          $tool = { param($n) Get-ChildItem $kit -Recurse -Filter $n | Where-Object FullName -like '*\x64\*' | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName }
-          $makeappx = & $tool 'makeappx.exe'
-          $signtool = & $tool 'signtool.exe'
-          $appx = "out\LongshotXboxProbe_$($env:VERSION)_x64.appx"
-          & $makeappx pack /d layout /p $appx /o
-          if ($LASTEXITCODE -ne 0) { throw "makeappx falhou" }
-          & $signtool sign /fd SHA256 /f signing.pfx /p $env:PFX_PASSWORD $appx
-          if ($LASTEXITCODE -ne 0) { throw "signtool falhou" }
-          $vc = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft SDKs\Windows Kits\10\ExtensionSDKs\Microsoft.VCLibs" -Recurse -Filter "Microsoft.VCLibs.x64.14.00.appx" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($vc) { New-Item -ItemType Directory -Force out\Dependencies | Out-Null; Copy-Item $vc.FullName out\Dependencies\ }
-          else { Write-Warning "VCLibs nao encontrado no SDK; instale-o no Xbox por outro meio se o app pedir." }
-          "## Xbox probe $($env:VERSION)`nCertificado estavel: $($env:STABLE_CERT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: xbox-probe-${{ env.VERSION }}
-          path: out
+              Virtual
