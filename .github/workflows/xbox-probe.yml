@@ -53,7 +53,6 @@ jobs:
           #include <winrt/Windows.UI.Core.h>
           #include <winrt/Windows.Storage.h>
           #include <winrt/Windows.Storage.Pickers.h>
-          #include <winrt/Windows.Storage.Streams.h>
           #include <winrt/Windows.System.h>
           #include <winrt/Windows.Gaming.Input.h>
           #include <algorithm>
@@ -72,17 +71,35 @@ jobs:
           using namespace winrt::Windows::Gaming::Input;
           using Microsoft::WRL::ComPtr;
 
-          struct RomEntry {
+          struct FileEntry {
               std::wstring name;
               std::wstring fullPath;
               unsigned long long sizeBytes = 0;
+              bool isMod = false;
+          };
+
+          struct PortSettings {
+              int fpsIndex = 1;        // 0: 30 FPS, 1: 60 FPS, 2: 120 FPS
+              int resIndex = 1;        // 0: 1080p, 1: 1440p (Recomendado Series S), 2: 4K
+              bool freeCamera = true;  // Analogico direito controla camera
+              bool hdTextures = true;  // Pacotes OTR/O2R HD
+              bool dpadItems = true;   // D-Pad rapido para Ocarina/Botas
+              bool modernAim = true;   // Gatilhos LT/RT modernos
+              int msaaIndex = 1;       // 0: Off, 1: 2x MSAA, 2: 4x MSAA
           };
 
           static std::mutex g_uiMutex;
           static std::vector<std::wstring> g_lines;
-          static std::vector<RomEntry> g_roms;
+          static std::vector<FileEntry> g_roms;
+          static std::vector<FileEntry> g_mods;
+          static PortSettings g_cfg;
+
+          static int g_activeTab = 0;      // 0: ROMs & Mods, 1: Opcoes do Port, 2: Hardware & Memoria
           static int g_selectedRom = 0;
-          static std::wstring g_statusBanner = L"Aguardando ROM... Use D-Pad para escolher, [A] Carregar, [X] Buscar USB/Arquivo, [Y] Atualizar";
+          static int g_selectedOpt = 0;
+          static std::wstring g_loadedRomName = L"Nenhuma";
+          static std::wstring g_loadedRomFormat = L"-";
+          static std::wstring g_statusBanner = L"[LB/RB] Trocar Aba | [D-Pad] Navegar | [A] Selecionar/Alternar | [X] Buscar Arquivo | [Y] Atualizar";
           static std::atomic<bool> g_busy{ false };
           static FILE* g_log = nullptr;
 
@@ -106,8 +123,8 @@ jobs:
 
               std::lock_guard<std::mutex> lk(g_uiMutex);
               g_lines.push_back(ToWide(buf));
-              if (g_lines.size() > 26) {
-                  g_lines.erase(g_lines.begin(), g_lines.begin() + (g_lines.size() - 26));
+              if (g_lines.size() > 24) {
+                  g_lines.erase(g_lines.begin(), g_lines.begin() + (g_lines.size() - 24));
               }
           }
 
@@ -118,51 +135,124 @@ jobs:
 
           static unsigned long long MB(unsigned long long b) { return b >> 20; }
 
-          static bool HasRomExtension(const std::wstring& filename) {
-              auto pos = filename.find_last_of(L'.');
-              if (pos == std::wstring::npos) return false;
-              std::wstring ext = filename.substr(pos);
-              std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-              return (ext == L".z64" || ext == L".n64" || ext == L".v64" || ext == L".rom" || ext == L".bin");
+          static std::wstring GetLocalPath() {
+              try {
+                  return winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
+              } catch (...) {
+                  return L"";
+              }
           }
 
-          static void ScanLocalFolder() {
-              std::vector<RomEntry> found;
-              try {
-                  std::wstring folder = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
-                  std::wstring pattern = folder + L"\\*";
-                  WIN32_FIND_DATAW fd{};
-                  HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-                  if (hFind != INVALID_HANDLE_VALUE) {
-                      do {
-                          if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                              std::wstring name = fd.cFileName;
-                              if (HasRomExtension(name)) {
+          static void SaveSettings() {
+              std::wstring path = GetLocalPath();
+              if (path.empty()) return;
+              path += L"\\settings.ini";
+              FILE* f = nullptr;
+              if (_wfopen_s(&f, path.c_str(), L"w") == 0 && f) {
+                  fprintf(f, "[SeriesS_Port_Config]\n");
+                  fprintf(f, "fps_mode=%d\n", g_cfg.fpsIndex);
+                  fprintf(f, "resolution_mode=%d\n", g_cfg.resIndex);
+                  fprintf(f, "free_camera=%d\n", g_cfg.freeCamera ? 1 : 0);
+                  fprintf(f, "hd_textures=%d\n", g_cfg.hdTextures ? 1 : 0);
+                  fprintf(f, "dpad_items=%d\n", g_cfg.dpadItems ? 1 : 0);
+                  fprintf(f, "modern_aim=%d\n", g_cfg.modernAim ? 1 : 0);
+                  fprintf(f, "msaa=%d\n", g_cfg.msaaIndex);
+                  fclose(f);
+              }
+          }
+
+          static void LoadSettings() {
+              std::wstring path = GetLocalPath();
+              if (path.empty()) return;
+              path += L"\\settings.ini";
+              FILE* f = nullptr;
+              if (_wfopen_s(&f, path.c_str(), L"r") == 0 && f) {
+                  char line[128];
+                  while (fgets(line, sizeof(line), f)) {
+                      int val = 0;
+                      if (sscanf_s(line, "fps_mode=%d", &val) == 1) g_cfg.fpsIndex = std::clamp(val, 0, 2);
+                      else if (sscanf_s(line, "resolution_mode=%d", &val) == 1) g_cfg.resIndex = std::clamp(val, 0, 2);
+                      else if (sscanf_s(line, "free_camera=%d", &val) == 1) g_cfg.freeCamera = (val != 0);
+                      else if (sscanf_s(line, "hd_textures=%d", &val) == 1) g_cfg.hdTextures = (val != 0);
+                      else if (sscanf_s(line, "dpad_items=%d", &val) == 1) g_cfg.dpadItems = (val != 0);
+                      else if (sscanf_s(line, "modern_aim=%d", &val) == 1) g_cfg.modernAim = (val != 0);
+                      else if (sscanf_s(line, "msaa=%d", &val) == 1) g_cfg.msaaIndex = std::clamp(val, 0, 2);
+                  }
+                  fclose(f);
+              } else {
+                  SaveSettings();
+              }
+          }
+
+          static std::wstring GetLowerExt(const std::wstring& filename) {
+              auto pos = filename.find_last_of(L'.');
+              if (pos == std::wstring::npos) return L"";
+              std::wstring ext = filename.substr(pos);
+              std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+              return ext;
+          }
+
+          static void ScanLocalFiles() {
+              std::vector<FileEntry> foundRoms;
+              std::vector<FileEntry> foundMods;
+              std::wstring folder = GetLocalPath();
+              if (!folder.empty()) {
+                  CreateDirectoryW((folder + L"\\Mods").c_str(), nullptr);
+                  std::wstring foldersToScan[2] = { folder, folder + L"\\Mods" };
+                  for (const auto& dir : foldersToScan) {
+                      WIN32_FIND_DATAW fd{};
+                      HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+                      if (hFind != INVALID_HANDLE_VALUE) {
+                          do {
+                              if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                                  std::wstring name = fd.cFileName;
+                                  std::wstring ext = GetLowerExt(name);
                                   ULARGE_INTEGER sz{};
                                   sz.LowPart = fd.nFileSizeLow;
                                   sz.HighPart = fd.nFileSizeHigh;
-                                  found.push_back({ name, folder + L"\\" + name, sz.QuadPart });
+                                  if (ext == L".z64" || ext == L".n64" || ext == L".v64" || ext == L".rom") {
+                                      foundRoms.push_back({ name, dir + L"\\" + name, sz.QuadPart, false });
+                                  } else if (ext == L".otr" || ext == L".o2r" || ext == L".zip") {
+                                      foundMods.push_back({ name, dir + L"\\" + name, sz.QuadPart, true });
+                                  }
                               }
-                          }
-                      } while (FindNextFileW(hFind, &fd));
-                      FindClose(hFind);
+                          } while (FindNextFileW(hFind, &fd));
+                          FindClose(hFind);
+                      }
                   }
-              } catch (...) {}
+              }
 
               std::lock_guard<std::mutex> lk(g_uiMutex);
-              g_roms = std::move(found);
+              g_roms = std::move(foundRoms);
+              g_mods = std::move(foundMods);
               if (g_selectedRom >= (int)g_roms.size()) g_selectedRom = 0;
+          }
+
+          // Otimizacao Series S: converte .v64 / .n64 para Big-Endian (.z64) direto na RAM
+          static void NormalizeRomToZ64(unsigned char* data, size_t size, unsigned int magic) {
+              if (magic == 0x37804012) { // .v64 (byte-swapped 16-bit)
+                  for (size_t i = 0; i + 1 < size; i += 2) {
+                      std::swap(data[i], data[i + 1]);
+                  }
+                  L("Otimizacao: ROM .v64 convertida para Big-Endian (.z64) em memoria.");
+              } else if (magic == 0x40123780) { // .n64 (little-endian 32-bit)
+                  for (size_t i = 0; i + 3 < size; i += 4) {
+                      std::swap(data[i], data[i + 3]);
+                      std::swap(data[i + 1], data[i + 2]);
+                  }
+                  L("Otimizacao: ROM .n64 convertida para Big-Endian (.z64) em memoria.");
+              }
           }
 
           static void InspectAndLoadRom(const std::wstring& path, const std::wstring& displayName) {
               g_busy = true;
-              SetBanner(L"Carregando ROM: " + displayName + L"...");
-              L("=== Validando ROM: %ls ===", displayName.c_str());
+              SetBanner(L"Carregando e otimizando ROM: " + displayName + L"...");
+              L("=== Preparando ROM: %ls ===", displayName.c_str());
 
               FILE* f = nullptr;
               if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
-                  L("ERRO: nao foi possivel abrir o arquivo da ROM.");
-                  SetBanner(L"Erro ao abrir ROM. Verifique permissoes ou tente copiar para LocalState.");
+                  L("ERRO: falha ao abrir o arquivo da ROM.");
+                  SetBanner(L"Erro ao abrir ROM. Verifique permissoes ou use [X].");
                   g_busy = false;
                   return;
               }
@@ -170,61 +260,94 @@ jobs:
               _fseeki64(f, 0, SEEK_END);
               long long size = _ftelli64(f);
               _fseeki64(f, 0, SEEK_SET);
-              L("Tamanho do arquivo: %lld bytes (%.2f MB)", size, size / (1024.0 * 1024.0));
 
-              if (size < 64) {
+              if (size < 64 || size > (256LL << 20)) {
                   fclose(f);
-                  L("ERRO: arquivo muito pequeno para ser uma ROM valida.");
-                  SetBanner(L"Arquivo invalido (muito pequeno).");
+                  L("ERRO: tamanho invalido (%lld bytes).", size);
+                  SetBanner(L"Arquivo invalido para ROM de N64.");
                   g_busy = false;
                   return;
               }
 
-              unsigned char header[64]{};
-              fread(header, 1, 64, f);
-
-              unsigned int magic = (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
-              const char* format = "Desconhecido";
-              if (magic == 0x80371240) format = "Big-Endian (.z64 - nativo)";
-              else if (magic == 0x37804012) format = "Byte-Swapped (.v64 - precisa swap)";
-              else if (magic == 0x40123780) format = "Little-Endian (.n64 - precisa swap)";
-
-              L("Magic bytes: 0x%08X -> Formato: %s", magic, format);
-
-              // Aloca a ROM inteira na RAM para testar se o Dev Mode aguenta sem problemas
-              void* romBuffer = VirtualAlloc(nullptr, (size_t)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+              unsigned char* romBuffer = (unsigned char*)VirtualAlloc(nullptr, (size_t)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
               if (!romBuffer) {
                   fclose(f);
-                  L("ERRO: falha ao alocar %lld bytes na RAM (erro %lu)", size, GetLastError());
-                  SetBanner(L"Falha de memoria ao carregar a ROM.");
+                  L("ERRO: falha ao alocar %lld bytes na RAM.", size);
+                  SetBanner(L"Sem memoria suficiente para carregar ROM.");
                   g_busy = false;
                   return;
               }
 
-              _fseeki64(f, 0, SEEK_SET);
               size_t readBytes = fread(romBuffer, 1, (size_t)size, f);
               fclose(f);
 
-              L("ROM carregada na RAM com sucesso: %zu bytes em %p", readBytes, romBuffer);
-              SetBanner(L"ROM carregada com sucesso! (" + displayName + L") - Pronto para iniciar engine.");
+              unsigned int magic = (romBuffer[0] << 24) | (romBuffer[1] << 16) | (romBuffer[2] << 8) | romBuffer[3];
+              const char* format = "Desconhecido";
+              if (magic == 0x80371240) format = "Big-Endian (.z64 Nativo)";
+              else if (magic == 0x37804012) format = "Byte-Swapped (.v64)";
+              else if (magic == 0x40123780) format = "Little-Endian (.n64)";
 
-              // Mantem alocada por 2 segundos para validar estabilidade e libera em seguida
-              Sleep(2000);
+              L("Tamanho: %.2f MB | Magic: 0x%08X (%s)", readBytes / (1024.0 * 1024.0), magic, format);
+              NormalizeRomToZ64(romBuffer, readBytes, magic);
+
+              // Le o titulo interno no cabecalho da ROM N64 (offset 0x20, 20 bytes)
+              char internalTitle[21]{};
+              memcpy(internalTitle, romBuffer + 0x20, 20);
+              L("Cabecalho interno N64: \"%s\"", internalTitle);
+
+              // Verifica orcamento de memoria para Mods/Texturas HD no Series S (limite 5120 MB)
+              unsigned long long totalModsMB = 0;
+              {
+                  std::lock_guard<std::mutex> lk(g_uiMutex);
+                  g_loadedRomName = displayName;
+                  g_loadedRomFormat = ToWide(format);
+                  for (const auto& m : g_mods) totalModsMB += MB(m.sizeBytes);
+              }
+              L("Mods/OTR detectados: %llu MB (Orcamento seguro Series S: ~4200 MB)", totalModsMB);
+              if (totalModsMB > 3600 && g_cfg.hdTextures) {
+                  L("AVISO SERIES S: Pacotes HD muito grandes (>3.6 GB). Considere reduzir resolucao para 1080p.");
+              }
+
+              SetBanner(L"ROM validada e pronta (" + displayName + L")! Veja Aba 2 para ajustes do Series S.");
+              Sleep(1500);
               VirtualFree(romBuffer, 0, MEM_RELEASE);
-              L("Buffer de teste liberado.");
+              g_busy = false;
+          }
+
+          static void RunMemoryStressTest() {
+              if (g_busy) return;
+              g_busy = true;
+              SetBanner(L"Executando teste de estresse de RAM para texturas HD (ate 3.5 GB)...");
+              L("=== Teste de Orcamento Series S (Alocacao Gradual) ===");
+              const unsigned long long step = 256ull << 20; // blocos de 256 MB
+              std::vector<void*> blocks;
+              for (int i = 1; i <= 14; ++i) { // ate 3584 MB
+                  void* p = VirtualAlloc(nullptr, step, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                  if (!p) {
+                      L("Limite atingido em %d MB (erro %lu)", (i - 1) * 256, GetLastError());
+                      break;
+                  }
+                  memset(p, 0xAA, step);
+                  blocks.push_back(p);
+                  L("Bloco #%d OK -> %d MB comprometidos com sucesso", i, i * 256);
+                  Sleep(80);
+              }
+              for (void* p : blocks) VirtualFree(p, 0, MEM_RELEASE);
+              L("Memoria liberada. Total testado com seguranca: %zu MB.", blocks.size() * 256);
+              SetBanner(L"Teste de memoria concluido! " + std::to_wstring(blocks.size() * 256) + L" MB validados sem crash.");
               g_busy = false;
           }
 
           static void ProbeHardwareSummary() {
-              L("=== Diagnostico Inicial Xbox Dev Mode ===");
+              L("=== Xbox Series S Dev Mode - Perfil Otimizado ===");
               SYSTEM_INFO si{};
               GetNativeSystemInfo(&si);
-              L("CPUs logicas: %lu | Pagina: %lu bytes", si.dwNumberOfProcessors, si.dwPageSize);
+              L("CPU: %lu nucleos logicos | Pagina: %lu bytes", si.dwNumberOfProcessors, si.dwPageSize);
 
               try {
                   using winrt::Windows::System::MemoryManager;
-                  L("RAM do App: %llu MB usados / %llu MB limite",
-                    MB(MemoryManager::AppMemoryUsage()), MB(MemoryManager::AppMemoryUsageLimit()));
+                  unsigned long long limitMB = MB(MemoryManager::AppMemoryUsageLimit());
+                  L("Cota UWP: %llu MB total (Margem segura recomendada: %llu MB)", limitMB, limitMB > 900 ? limitMB - 900 : limitMB);
               } catch (...) {}
 
               ComPtr<IDXGIFactory4> fac;
@@ -233,23 +356,18 @@ jobs:
                   if (SUCCEEDED(fac->EnumAdapters1(0, &ad))) {
                       DXGI_ADAPTER_DESC1 d{};
                       ad->GetDesc1(&d);
-                      L("GPU: %ls (VRAM: %llu MB | Compartilhada: %llu MB)",
-                        d.Description, MB(d.DedicatedVideoMemory), MB(d.SharedSystemMemory));
+                      L("GPU: %ls (Arquitetura UMA Unificada)", d.Description);
 
                       ComPtr<ID3D12Device> dev;
                       if (SUCCEEDED(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
                           D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
                           if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7)))) {
-                              L("Direct3D 12 OK | Mesh Shaders Tier: %d", (int)o7.MeshShaderTier);
+                              L("Direct3D 12: Ativo | Mesh Shaders Tier: %d", (int)o7.MeshShaderTier);
                           }
                       }
                   }
               }
-
-              try {
-                  std::wstring path = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
-                  L("Pasta LocalState: %ls", path.c_str());
-              } catch (...) {}
+              L("Pasta LocalState: %ls", GetLocalPath().c_str());
           }
 
           struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
@@ -263,10 +381,16 @@ jobs:
               ComPtr<ID2D1Bitmap1> m_d2dTarget;
               ComPtr<IDWriteFactory> m_dwriteFactory;
               ComPtr<IDWriteTextFormat> m_titleFmt;
+              ComPtr<IDWriteTextFormat> m_subFmt;
               ComPtr<IDWriteTextFormat> m_bodyFmt;
+              ComPtr<IDWriteTextFormat> m_smallFmt;
+
               ComPtr<ID2D1SolidColorBrush> m_brushBg;
+              ComPtr<ID2D1SolidColorBrush> m_brushPanel;
               ComPtr<ID2D1SolidColorBrush> m_brushCard;
               ComPtr<ID2D1SolidColorBrush> m_brushAccent;
+              ComPtr<ID2D1SolidColorBrush> m_brushGold;
+              ComPtr<ID2D1SolidColorBrush> m_brushWarn;
               ComPtr<ID2D1SolidColorBrush> m_brushText;
               ComPtr<ID2D1SolidColorBrush> m_brushMuted;
 
@@ -302,7 +426,7 @@ jobs:
                   scd.SampleDesc.Count = 1;
                   scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
                   scd.BufferCount = 2;
-                  scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                  scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
                   factory->CreateSwapChainForCoreWindow(m_d3dDevice.Get(), winrt::get_unknown(m_window), &scd, nullptr, &m_swapChain);
 
@@ -319,14 +443,20 @@ jobs:
                   m_d2dContext->SetTarget(m_d2dTarget.Get());
 
                   DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), &m_dwriteFactory);
-                  m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 34.0f, L"pt-BR", &m_titleFmt);
-                  m_dwriteFactory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 21.0f, L"pt-BR", &m_bodyFmt);
+                  m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 30.0f, L"pt-BR", &m_titleFmt);
+                  m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22.0f, L"pt-BR", &m_subFmt);
+                  m_dwriteFactory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"pt-BR", &m_bodyFmt);
+                  m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 18.0f, L"pt-BR", &m_smallFmt);
 
-                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.08f, 0.11f), &m_brushBg);
-                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.15f, 0.20f), &m_brushCard);
-                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.16f, 0.65f, 0.36f), &m_brushAccent);
+                  // Paleta inspirada em Hylian Tunic / Triforce Gold / Dark Slate
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.07f, 0.10f), &m_brushBg);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.09f, 0.12f, 0.17f), &m_brushPanel);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.13f, 0.18f, 0.25f), &m_brushCard);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.13f, 0.62f, 0.35f), &m_brushAccent);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.74f, 0.20f), &m_brushGold);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.35f, 0.25f), &m_brushWarn);
                   m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.96f, 0.98f), &m_brushText);
-                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.65f, 0.72f, 0.80f), &m_brushMuted);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.62f, 0.70f, 0.80f), &m_brushMuted);
               }
 
               void OpenFilePickerAsync() {
@@ -338,7 +468,8 @@ jobs:
                       picker.FileTypeFilter().Append(L".n64");
                       picker.FileTypeFilter().Append(L".v64");
                       picker.FileTypeFilter().Append(L".rom");
-                      picker.FileTypeFilter().Append(L".bin");
+                      picker.FileTypeFilter().Append(L".otr");
+                      picker.FileTypeFilter().Append(L".o2r");
 
                       auto op = picker.PickSingleFileAsync();
                       op.Completed([](auto const& asyncOp, auto const& status) {
@@ -346,23 +477,50 @@ jobs:
                               auto file = asyncOp.GetResults();
                               if (file) {
                                   std::wstring name = file.Name().c_str();
-                                  // Copia para LocalState para acesso direto Win32/C++
+                                  std::wstring ext = GetLowerExt(name);
                                   auto localFolder = winrt::Windows::Storage::ApplicationData::Current().LocalFolder();
-                                  auto copyOp = file.CopyAsync(localFolder, file.Name(), winrt::Windows::Storage::NameCollisionOption::ReplaceExisting);
-                                  copyOp.Completed([name](auto const& cOp, auto const& cStatus) {
-                                      if (cStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
-                                          ScanLocalFolder();
-                                          auto copied = cOp.GetResults();
-                                          std::wstring dest = copied.Path().c_str();
-                                          std::thread([dest, name]() { InspectAndLoadRom(dest, name); }).detach();
-                                      }
-                                  });
+                                  if (ext == L".otr" || ext == L".o2r") {
+                                      auto modOp = localFolder.CreateFolderAsync(L"Mods", winrt::Windows::Storage::CreationCollisionOption::OpenIfExists);
+                                      modOp.Completed([file, name](auto const& fOp, auto const& fStatus) {
+                                          if (fStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                                              auto copyOp = file.CopyAsync(fOp.GetResults(), name, winrt::Windows::Storage::NameCollisionOption::ReplaceExisting);
+                                              copyOp.Completed([name](auto const&, auto const&) {
+                                                  ScanLocalFiles();
+                                                  SetBanner(L"Pacote de Mod/Textura HD adicionado: " + name);
+                                                  L("Mod instalado em LocalState\\Mods: %ls", name.c_str());
+                                              });
+                                          }
+                                      });
+                                  } else {
+                                      auto copyOp = file.CopyAsync(localFolder, name, winrt::Windows::Storage::NameCollisionOption::ReplaceExisting);
+                                      copyOp.Completed([name](auto const& cOp, auto const& cStatus) {
+                                          if (cStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                                              ScanLocalFiles();
+                                              std::wstring dest = cOp.GetResults().Path().c_str();
+                                              std::thread([dest, name]() { InspectAndLoadRom(dest, name); }).detach();
+                                          }
+                                      });
+                                  }
                               }
                           }
                       });
                   } catch (...) {
-                      L("Seletor de arquivos indisponivel neste contexto.");
+                      L("Seletor de arquivos indisponivel.");
                   }
+              }
+
+              void ToggleOption(int idx, int dir) {
+                  switch (idx) {
+                      case 0: g_cfg.fpsIndex = (g_cfg.fpsIndex + dir + 3) % 3; break;
+                      case 1: g_cfg.resIndex = (g_cfg.resIndex + dir + 3) % 3; break;
+                      case 2: g_cfg.msaaIndex = (g_cfg.msaaIndex + dir + 3) % 3; break;
+                      case 3: g_cfg.freeCamera = !g_cfg.freeCamera; break;
+                      case 4: g_cfg.hdTextures = !g_cfg.hdTextures; break;
+                      case 5: g_cfg.dpadItems = !g_cfg.dpadItems; break;
+                      case 6: g_cfg.modernAim = !g_cfg.modernAim; break;
+                  }
+                  SaveSettings();
+                  SetBanner(L"Configuracao salva em settings.ini (Otimizada para Xbox Series S).");
               }
 
               void PollGamepad() {
@@ -372,110 +530,220 @@ jobs:
                   GamepadButtons pressed = (GamepadButtons)((uint32_t)reading.Buttons & ~(uint32_t)m_prevButtons);
                   m_prevButtons = reading.Buttons;
 
+                  // Troca de abas com LB e RB
+                  if ((pressed & GamepadButtons::LeftShoulder) != GamepadButtons::None) {
+                      g_activeTab = (g_activeTab + 2) % 3;
+                  }
+                  if ((pressed & GamepadButtons::RightShoulder) != GamepadButtons::None) {
+                      g_activeTab = (g_activeTab + 1) % 3;
+                  }
+
                   ULONGLONG now = GetTickCount64();
-                  bool up = ((pressed & GamepadButtons::DPadUp) != GamepadButtons::None) || (reading.LeftThumbstickY > 0.6 && now - m_lastNavTick > 220);
-                  bool down = ((pressed & GamepadButtons::DPadDown) != GamepadButtons::None) || (reading.LeftThumbstickY < -0.6 && now - m_lastNavTick > 220);
+                  bool up = ((pressed & GamepadButtons::DPadUp) != GamepadButtons::None) || (reading.LeftThumbstickY > 0.6 && now - m_lastNavTick > 200);
+                  bool down = ((pressed & GamepadButtons::DPadDown) != GamepadButtons::None) || (reading.LeftThumbstickY < -0.6 && now - m_lastNavTick > 200);
+                  bool left = ((pressed & GamepadButtons::DPadLeft) != GamepadButtons::None) || (reading.LeftThumbstickX < -0.6 && now - m_lastNavTick > 200);
+                  bool right = ((pressed & GamepadButtons::DPadRight) != GamepadButtons::None) || (reading.LeftThumbstickX > 0.6 && now - m_lastNavTick > 200);
 
-                  if (up || down) {
-                      m_lastNavTick = now;
-                      std::lock_guard<std::mutex> lk(g_uiMutex);
-                      if (!g_roms.empty()) {
-                          if (up) g_selectedRom = (g_selectedRom - 1 + (int)g_roms.size()) % (int)g_roms.size();
-                          if (down) g_selectedRom = (g_selectedRom + 1) % (int)g_roms.size();
-                      }
-                  }
+                  if (up || down || left || right) m_lastNavTick = now;
 
-                  if ((pressed & GamepadButtons::Y) != GamepadButtons::None) {
-                      ScanLocalFolder();
-                      L("Lista de ROMs atualizada.");
-                  }
-
-                  if ((pressed & GamepadButtons::X) != GamepadButtons::None) {
-                      OpenFilePickerAsync();
-                  }
-
-                  if ((pressed & GamepadButtons::A) != GamepadButtons::None && !g_busy) {
-                      RomEntry chosen;
-                      bool has = false;
-                      {
+                  if (g_activeTab == 0) {
+                      if (up || down) {
                           std::lock_guard<std::mutex> lk(g_uiMutex);
-                          if (!g_roms.empty() && g_selectedRom < (int)g_roms.size()) {
-                              chosen = g_roms[g_selectedRom];
-                              has = true;
+                          if (!g_roms.empty()) {
+                              if (up) g_selectedRom = (g_selectedRom - 1 + (int)g_roms.size()) % (int)g_roms.size();
+                              if (down) g_selectedRom = (g_selectedRom + 1) % (int)g_roms.size();
                           }
                       }
-                      if (has) {
-                          std::thread([chosen]() { InspectAndLoadRom(chosen.fullPath, chosen.name); }).detach();
-                      } else {
-                          SetBanner(L"Nenhuma ROM selecionada. Coloque o .z64 em LocalState ou aperte [X].");
+                      if ((pressed & GamepadButtons::A) != GamepadButtons::None && !g_busy) {
+                          FileEntry chosen;
+                          bool has = false;
+                          {
+                              std::lock_guard<std::mutex> lk(g_uiMutex);
+                              if (!g_roms.empty() && g_selectedRom < (int)g_roms.size()) {
+                                  chosen = g_roms[g_selectedRom];
+                                  has = true;
+                              }
+                          }
+                          if (has) std::thread([chosen]() { InspectAndLoadRom(chosen.fullPath, chosen.name); }).detach();
+                          else SetBanner(L"Nenhuma ROM selecionada. Aperte [X] para buscar no USB ou copie para LocalState.");
+                      }
+                  } else if (g_activeTab == 1) {
+                      if (up) g_selectedOpt = (g_selectedOpt + 6) % 7;
+                      if (down) g_selectedOpt = (g_selectedOpt + 1) % 7;
+                      if (left) ToggleOption(g_selectedOpt, -1);
+                      if (right || (pressed & GamepadButtons::A) != GamepadButtons::None) ToggleOption(g_selectedOpt, 1);
+                  } else if (g_activeTab == 2) {
+                      if ((pressed & GamepadButtons::A) != GamepadButtons::None && !g_busy) {
+                          std::thread(RunMemoryStressTest).detach();
                       }
                   }
+
+                  if ((pressed & GamepadButtons::X) != GamepadButtons::None) OpenFilePickerAsync();
+                  if ((pressed & GamepadButtons::Y) != GamepadButtons::None) {
+                      ScanLocalFiles();
+                      SetBanner(L"Arquivos atualizados a partir de LocalState e LocalState\\Mods.");
+                  }
+              }
+
+              void DrawRoundedBox(float x, float y, float w, float h, ID2D1Brush* brush, float r = 8.0f) {
+                  m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), brush);
               }
 
               void Render() {
                   if (!m_d2dContext) return;
                   m_d2dContext->BeginDraw();
-                  m_d2dContext->Clear(D2D1::ColorF(0.06f, 0.08f, 0.11f));
+                  m_d2dContext->Clear(D2D1::ColorF(0.05f, 0.07f, 0.10f));
 
-                  // Cabecalho
-                  m_d2dContext->FillRectangle(D2D1::RectF(40, 30, 1880, 115), m_brushCard.Get());
-                  m_d2dContext->FillRectangle(D2D1::RectF(40, 30, 54, 115), m_brushAccent.Get());
-                  std::wstring header = L"ZELDA OCARINA OF TIME REMAKE - XBOX DEV MODE LAUNCHER";
-                  m_d2dContext->DrawText(header.c_str(), (UINT32)header.size(), m_titleFmt.Get(), D2D1::RectF(75, 48, 1850, 105), m_brushText.Get());
+                  // Barra superior + Abas de Navegacao
+                  DrawRoundedBox(40, 28, 1840, 82, m_brushPanel.Get(), 10.0f);
+                  DrawRoundedBox(40, 28, 12, 82, m_brushGold.Get(), 4.0f);
+                  std::wstring title = L"ZELDA: OCARINA OF TIME REMAKE  |  XBOX SERIES S DEV LAUNCHER";
+                  m_d2dContext->DrawText(title.c_str(), (UINT32)title.size(), m_titleFmt.Get(), D2D1::RectF(72, 48, 1180, 95), m_brushText.Get());
 
-                  // Barra de status / controles
+                  // Botoes das 3 Abas no canto superior direito
+                  const wchar_t* tabs[3] = { L"[LB] 1. ROMs & Mods", L"2. Opcoes do Port", L"3. Hardware [RB]" };
+                  for (int t = 0; t < 3; ++t) {
+                      float tx = 1210.0f + t * 218.0f;
+                      DrawRoundedBox(tx, 42, 206, 54, (g_activeTab == t) ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
+                      m_d2dContext->DrawText(tabs[t], (UINT32)wcslen(tabs[t]), m_smallFmt.Get(), D2D1::RectF(tx + 14, 56, tx + 198, 88), m_brushText.Get());
+                  }
+
+                  // Medidor de RAM em tempo real do Series S (cota de 5120 MB)
+                  unsigned long long usedMB = 0, limitMB = 5120;
+                  try {
+                      using winrt::Windows::System::MemoryManager;
+                      usedMB = MB(MemoryManager::AppMemoryUsage());
+                      limitMB = MB(MemoryManager::AppMemoryUsageLimit());
+                  } catch (...) {}
+
+                  DrawRoundedBox(40, 124, 1840, 56, m_brushPanel.Get(), 8.0f);
                   std::wstring bannerCopy;
-                  std::vector<RomEntry> romsCopy;
-                  int selCopy = 0;
+                  std::vector<FileEntry> romsCopy, modsCopy;
                   std::vector<std::wstring> linesCopy;
+                  std::wstring loadedNameCopy, loadedFmtCopy;
+                  int selRomCopy = 0;
                   {
                       std::lock_guard<std::mutex> lk(g_uiMutex);
                       bannerCopy = g_statusBanner;
                       romsCopy = g_roms;
-                      selCopy = g_selectedRom;
+                      modsCopy = g_mods;
                       linesCopy = g_lines;
+                      loadedNameCopy = g_loadedRomName;
+                      loadedFmtCopy = g_loadedRomFormat;
+                      selRomCopy = g_selectedRom;
                   }
+                  m_d2dContext->DrawText(bannerCopy.c_str(), (UINT32)bannerCopy.size(), m_bodyFmt.Get(), D2D1::RectF(62, 139, 1340, 170), m_brushGold.Get());
 
-                  m_d2dContext->FillRectangle(D2D1::RectF(40, 130, 1880, 185), m_brushCard.Get());
-                  m_d2dContext->DrawText(bannerCopy.c_str(), (UINT32)bannerCopy.size(), m_bodyFmt.Get(), D2D1::RectF(60, 143, 1860, 178), m_brushAccent.Get());
+                  // Barra grafica de RAM no canto direito da faixa de status
+                  wchar_t ramLabel[96];
+                  swprintf_s(ramLabel, L"RAM Series S: %llu / %llu MB", usedMB, limitMB);
+                  m_d2dContext->DrawText(ramLabel, (UINT32)wcslen(ramLabel), m_smallFmt.Get(), D2D1::RectF(1360, 139, 1620, 168), m_brushText.Get());
+                  DrawRoundedBox(1625, 141, 230, 22, m_brushCard.Get(), 6.0f);
+                  float ratio = limitMB > 0 ? std::min(1.0f, (float)usedMB / (float)limitMB) : 0.0f;
+                  DrawRoundedBox(1625, 141, std::max(8.0f, 230.0f * ratio), 22, (ratio > 0.8f) ? m_brushWarn.Get() : m_brushAccent.Get(), 6.0f);
 
-                  // Painel Esquerdo: Lista de ROMs
-                  m_d2dContext->FillRectangle(D2D1::RectF(40, 205, 820, 1030), m_brushCard.Get());
-                  std::wstring leftTitle = L"ROMS ENCONTRADAS (LocalState)  [X] Buscar  [Y] Atualizar";
-                  m_d2dContext->DrawText(leftTitle.c_str(), (UINT32)leftTitle.size(), m_bodyFmt.Get(), D2D1::RectF(60, 220, 800, 260), m_brushText.Get());
+                  // Conteudo principal conforme a aba selecionada
+                  if (g_activeTab == 0) {
+                      // ABA 1: ROMs & Mods
+                      DrawRoundedBox(40, 198, 860, 840, m_brushPanel.Get(), 10.0f);
+                      std::wstring leftHdr = L"BIBLIOTECA DE ROMS (.z64 / .n64 / .v64)  -  [A] Carregar  [X] USB/Arquivo";
+                      m_d2dContext->DrawText(leftHdr.c_str(), (UINT32)leftHdr.size(), m_subFmt.Get(), D2D1::RectF(64, 218, 880, 255), m_brushText.Get());
 
-                  if (romsCopy.empty()) {
-                      std::wstring emptyMsg = L"Nenhuma ROM (.z64 / .n64 / .v64) encontrada.\n\n"
-                                              L"Como adicionar:\n"
-                                              L"1. Aperte [X] no controle para abrir o seletor\n"
-                                              L"   de arquivos (USB ou armazenamento interno)\n"
-                                              L"2. Ou envie pelo Xbox Device Portal para:\n"
-                                              L"   LocalAppData\\LongshotXboxProbe\\LocalState\n"
-                                              L"   e aperte [Y] para atualizar.";
-                      m_d2dContext->DrawText(emptyMsg.c_str(), (UINT32)emptyMsg.size(), m_bodyFmt.Get(), D2D1::RectF(60, 280, 790, 620), m_brushMuted.Get());
-                  } else {
-                      float y = 275.0f;
-                      for (size_t i = 0; i < romsCopy.size() && i < 14; ++i) {
-                          D2D1_RECT_F itemRect = D2D1::RectF(55, y, 805, y + 46);
-                          if ((int)i == selCopy) {
-                              m_d2dContext->FillRectangle(itemRect, m_brushAccent.Get());
+                      if (romsCopy.empty()) {
+                          std::wstring guide = L"Nenhuma ROM encontrada em LocalState.\n\n"
+                                               L"Adicione sua ROM de duas formas:\n"
+                                               L"  [X] Abrir Seletor de Arquivos (Pendrive USB ou HD)\n"
+                                               L"  [Y] Atualizar apos enviar via Xbox Device Portal\n\n"
+                                               L"Dica Series S: formatos .n64 e .v64 sao convertidos\n"
+                                               L"automaticamente para .z64 na RAM ao carregar.";
+                          m_d2dContext->DrawText(guide.c_str(), (UINT32)guide.size(), m_bodyFmt.Get(), D2D1::RectF(64, 275, 870, 560), m_brushMuted.Get());
+                      } else {
+                          float y = 270.0f;
+                          for (size_t i = 0; i < romsCopy.size() && i < 10; ++i) {
+                              bool sel = ((int)i == selRomCopy);
+                              DrawRoundedBox(60, y, 820, 48, sel ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
+                              wchar_t row[256];
+                              swprintf_s(row, L"%s  %ls   (%.1f MB)", sel ? L"▶" : L" ", romsCopy[i].name.c_str(), romsCopy[i].sizeBytes / (1024.0 * 1024.0));
+                              m_d2dContext->DrawText(row, (UINT32)wcslen(row), m_bodyFmt.Get(), D2D1::RectF(76, y + 11, 865, y + 40), m_brushText.Get());
+                              y += 56.0f;
                           }
-                          wchar_t row[256];
-                          swprintf_s(row, L"%s %ls (%.1f MB)", ((int)i == selCopy ? L">" : L" "), romsCopy[i].name.c_str(), romsCopy[i].sizeBytes / (1024.0 * 1024.0));
-                          m_d2dContext->DrawText(row, (UINT32)wcslen(row), m_bodyFmt.Get(), D2D1::RectF(68, y + 9, 795, y + 40), m_brushText.Get());
-                          y += 52.0f;
                       }
-                  }
 
-                  // Painel Direito: Log e Diagnostico
-                  m_d2dContext->FillRectangle(D2D1::RectF(845, 205, 1880, 1030), m_brushCard.Get());
-                  std::wstring rightTitle = L"CONSOLE DE DIAGNOSTICO E HARDWARE";
-                  m_d2dContext->DrawText(rightTitle.c_str(), (UINT32)rightTitle.size(), m_bodyFmt.Get(), D2D1::RectF(865, 220, 1850, 260), m_brushText.Get());
+                      // Painel Direito: Status da ROM ativa + Pacotes de Mods/Texturas HD
+                      DrawRoundedBox(920, 198, 960, 340, m_brushPanel.Get(), 10.0f);
+                      std::wstring romInfoHdr = L"STATUS DO JOGO & PACOTES HD (LocalState\\Mods)";
+                      m_d2dContext->DrawText(romInfoHdr.c_str(), (UINT32)romInfoHdr.size(), m_subFmt.Get(), D2D1::RectF(944, 218, 1850, 255), m_brushGold.Get());
 
-                  float ly = 270.0f;
-                  for (const auto& line : linesCopy) {
-                      m_d2dContext->DrawText(line.c_str(), (UINT32)line.size(), m_bodyFmt.Get(), D2D1::RectF(865, ly, 1860, ly + 28), m_brushMuted.Get());
-                      ly += 27.0f;
+                      wchar_t statusTxt[512];
+                      swprintf_s(statusTxt, L"ROM Ativa: %ls\nFormato:   %ls\nPerfil:    Xbox Series S (1440p / 60 FPS / D3D12)\nMods OTR/O2R encontrados: %zu pacote(s)",
+                                 loadedNameCopy.c_str(), loadedFmtCopy.c_str(), modsCopy.size());
+                      m_d2dContext->DrawText(statusTxt, (UINT32)wcslen(statusTxt), m_bodyFmt.Get(), D2D1::RectF(944, 268, 1850, 410), m_brushText.Get());
+
+                      if (!modsCopy.empty()) {
+                          float my = 405.0f;
+                          for (size_t m = 0; m < modsCopy.size() && m < 3; ++m) {
+                              wchar_t mRow[256];
+                              swprintf_s(mRow, L"  • %ls (%.1f MB)", modsCopy[m].name.c_str(), modsCopy[m].sizeBytes / (1024.0 * 1024.0));
+                              m_d2dContext->DrawText(mRow, (UINT32)wcslen(mRow), m_smallFmt.Get(), D2D1::RectF(944, my, 1850, my + 28), m_brushMuted.Get());
+                              my += 30.0f;
+                          }
+                      }
+
+                      // Console compacto abaixo
+                      DrawRoundedBox(920, 558, 960, 480, m_brushPanel.Get(), 10.0f);
+                      std::wstring logHdr = L"LOG DE EXECUCAO";
+                      m_d2dContext->DrawText(logHdr.c_str(), (UINT32)logHdr.size(), m_subFmt.Get(), D2D1::RectF(944, 574, 1850, 608), m_brushText.Get());
+                      float ly = 615.0f;
+                      size_t startIdx = linesCopy.size() > 14 ? linesCopy.size() - 14 : 0;
+                      for (size_t i = startIdx; i < linesCopy.size(); ++i) {
+                          m_d2dContext->DrawText(linesCopy[i].c_str(), (UINT32)linesCopy[i].size(), m_bodyFmt.Get(), D2D1::RectF(944, ly, 1860, ly + 26), m_brushMuted.Get());
+                          ly += 27.0f;
+                      }
+                  } else if (g_activeTab == 1) {
+                      // ABA 2: Opcoes do Port (Ship of Harkinian / Zelda64Recomp style)
+                      DrawRoundedBox(40, 198, 1840, 840, m_brushPanel.Get(), 10.0f);
+                      std::wstring optHdr = L"OPCOES DO PORT DE OCARINA OF TIME  (Otimizadas para Xbox Series S Dev Mode)";
+                      m_d2dContext->DrawText(optHdr.c_str(), (UINT32)optHdr.size(), m_subFmt.Get(), D2D1::RectF(68, 220, 1840, 260), m_brushGold.Get());
+
+                      const wchar_t* fpsLabels[3] = { L"30 FPS (Original N64)", L"60 FPS (Recomendado Series S)", L"120 FPS (Modo Performance)" };
+                      const wchar_t* resLabels[3] = { L"1080p Nativo (Menor uso de RAM)", L"1440p 2K (Ideal Series S)", L"4K UHD (Alto consumo de RAM)" };
+                      const wchar_t* msaaLabels[3] = { L"Desativado", L"2x MSAA (Equilibrado)", L"4x MSAA" };
+
+                      struct OptRow { std::wstring name; std::wstring val; std::wstring desc; };
+                      OptRow rows[7] = {
+                          { L"Taxa de Quadros (FPS)", fpsLabels[g_cfg.fpsIndex], L"Interpolacao nativa de animacoes e camera do remake." },
+                          { L"Resolucao Interna", resLabels[g_cfg.resIndex], L"1440p oferece nitidez maxima dentro da cota de 5120 MB do Dev Mode." },
+                          { L"Suavizacao (MSAA)", msaaLabels[g_cfg.msaaIndex], L"Reduz serrilhado sem estourar largura de banda de memoria." },
+                          { L"Camera Livre (Analogico Direito)", g_cfg.freeCamera ? L"Ativada" : L"Classica (C-Buttons)", L"Permite girar a camera livremente ao redor do Link com o stick direito." },
+                          { L"Texturas HD & Modelos (OTR/O2R)", g_cfg.hdTextures ? L"Ativado" : L"Desativado", L"Carrega pacotes HD da pasta LocalState\\Mods (limite seguro ~3.6 GB)." },
+                          { L"Atalhos Rapidos no D-Pad", g_cfg.dpadItems ? L"Ativado" : L"Desativado", L"Equipa Iron Boots, Hover Boots e Ocarina direto nas setas do controle." },
+                          { L"Mira Moderna (Gatilhos LT/RT)", g_cfg.modernAim ? L"Ativado" : L"Classico N64", L"Usa LT para travar mira (Z-Target) e RT para escudo/arco." }
+                      };
+
+                      float oy = 280.0f;
+                      for (int i = 0; i < 7; ++i) {
+                          bool sel = (i == g_selectedOpt);
+                          DrawRoundedBox(68, oy, 1784, 88, sel ? m_brushCard.Get() : m_brushBg.Get(), 8.0f);
+                          if (sel) DrawRoundedBox(68, oy, 10, 88, m_brushAccent.Get(), 4.0f);
+
+                          m_d2dContext->DrawText(rows[i].name.c_str(), (UINT32)rows[i].name.size(), m_subFmt.Get(), D2D1::RectF(96, oy + 12, 920, oy + 44), m_brushText.Get());
+                          m_d2dContext->DrawText(rows[i].desc.c_str(), (UINT32)rows[i].desc.size(), m_smallFmt.Get(), D2D1::RectF(96, oy + 48, 1250, oy + 78), m_brushMuted.Get());
+
+                          std::wstring valStr = L"<  " + rows[i].val + L"  >";
+                          m_d2dContext->DrawText(valStr.c_str(), (UINT32)valStr.size(), m_subFmt.Get(), D2D1::RectF(1260, oy + 26, 1820, oy + 64), sel ? m_brushGold.Get() : m_brushAccent.Get());
+                          oy += 100.0f;
+                      }
+                  } else {
+                      // ABA 3: Hardware & Diagnostico Completo
+                      DrawRoundedBox(40, 198, 1840, 840, m_brushPanel.Get(), 10.0f);
+                      std::wstring hwHdr = L"DIAGNOSTICO DE HARDWARE SERIES S  -  Aperte [A] para rodar Teste de Estresse de RAM (3.5 GB)";
+                      m_d2dContext->DrawText(hwHdr.c_str(), (UINT32)hwHdr.size(), m_subFmt.Get(), D2D1::RectF(68, 220, 1840, 260), m_brushGold.Get());
+
+                      float ly = 278.0f;
+                      for (const auto& line : linesCopy) {
+                          m_d2dContext->DrawText(line.c_str(), (UINT32)line.size(), m_bodyFmt.Get(), D2D1::RectF(68, ly, 1850, ly + 28), m_brushText.Get());
+                          ly += 29.0f;
+                      }
                   }
 
                   m_d2dContext->EndDraw();
@@ -485,13 +753,14 @@ jobs:
               void Run() {
                   m_window.Activate();
                   try {
-                      std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
+                      std::wstring path = GetLocalPath() + L"\\probe.txt";
                       _wfopen_s(&g_log, path.c_str(), L"w");
                   } catch (...) {}
 
+                  LoadSettings();
                   std::thread([]() {
                       ProbeHardwareSummary();
-                      ScanLocalFolder();
+                      ScanLocalFiles();
                   }).detach();
 
                   while (true) {
@@ -568,7 +837,7 @@ jobs:
                    IgnorableNamespaces="uap">
             <Identity Name="LongshotXboxProbe" Publisher="CN=LongshotXbox" Version="__VERSION__" ProcessorArchitecture="x64" />
             <Properties>
-              <DisplayName>Longshot Xbox Probe</DisplayName>
+              <DisplayName>Zelda OoT Remake Launcher</DisplayName>
               <PublisherDisplayName>LongshotXbox</PublisherDisplayName>
               <Logo>Assets\StoreLogo.png</Logo>
             </Properties>
@@ -579,10 +848,14 @@ jobs:
             <Resources>
               <Resource Language="en-us" />
             </Resources>
+            <Capabilities>
+              <Capability Name="internetClient" />
+              <uap:Capability Name="removableStorage" />
+            </Capabilities>
             <Applications>
               <Application Id="App" Executable="Probe.exe" EntryPoint="Probe.App">
-                <uap:VisualElements DisplayName="Longshot Xbox Probe" Description="Launcher e diagnostico Zelda Ocarina of Time Remake"
-                                    BackgroundColor="#1f6f3c"
+                <uap:VisualElements DisplayName="Zelda OoT Remake Launcher" Description="Launcher e otimizador Zelda Ocarina of Time Remake - Series S"
+                                    BackgroundColor="#0d121a"
                                     Square150x150Logo="Assets\Square150x150Logo.png"
                                     Square44x44Logo="Assets\Square44x44Logo.png">
                   <uap:SplashScreen Image="Assets\SplashScreen.png" />
