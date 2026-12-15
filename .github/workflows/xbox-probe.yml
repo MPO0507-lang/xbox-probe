@@ -334,9 +334,6 @@ jobs:
             <ItemDefinitionGroup>
               <ClCompile>
                 <LanguageStandard>stdcpp17</LanguageStandard>
-<PrecompiledHeader>NotUsing</PrecompiledHeader>
-<CompileAsWinRT>false</CompileAsWinRT>
-<ConformanceMode>true</ConformanceMode>
                 <PrecompiledHeader>NotUsing</PrecompiledHeader>
                 <CompileAsWinRT>false</CompileAsWinRT>
                 <ConformanceMode>true</ConformanceMode>
@@ -348,7 +345,6 @@ jobs:
               </ClCompile>
               <Link>
                 <AdditionalDependencies>d3d12.lib;dxgi.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
-<GenerateWindowsMetadata>false</GenerateWindowsMetadata>
                 <GenerateWindowsMetadata>false</GenerateWindowsMetadata>
               </Link>
             </ItemDefinitionGroup>
