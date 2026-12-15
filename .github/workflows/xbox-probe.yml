@@ -1,1 +1,443 @@
+name: Xbox probe
 
+# Compila um app UWP minimo (sem nada do jogo) que mede o que o dev mode do Xbox
+# realmente permite: reserva de memoria virtual, memoria do app, Direct3D 12
+# (mesh shaders, binding tier, heap a partir de memoria do host) e controle.
+# O resultado fica em probe.txt, dentro dos arquivos do app (Device Portal).
+#
+# Atualizacao sem desinstalar: o nome e o publisher do pacote nunca mudam, a
+# versao sobe a cada execucao (1.0.<numero da execucao>.0) e o pacote e assinado
+# sempre pelo mesmo certificado (segredos CERT_PFX_BASE64 e CERT_PASSWORD).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      CERT_PFX_BASE64: ${{ secrets.CERT_PFX_BASE64 }}
+      CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+    steps:
+      - name: Ferramentas C++ para UWP
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$installer\vswhere.exe" -latest -products * -property installationPath
+          Write-Host "Visual Studio em $vs"
+          $has = { Test-Path "$vs\VC\Tools\MSVC\*\lib\x64\store" }
+          if (-not (& $has)) {
+            foreach ($id in "Microsoft.VisualStudio.ComponentGroup.UWP.VC", "Microsoft.VisualStudio.ComponentGroup.UWP.VC.BuildTools") {
+              Write-Host "Instalando $id"
+              Start-Process "$installer\setup.exe" -Wait -ArgumentList "modify --installPath `"$vs`" --add $id --quiet --norestart --noUpdateInstaller"
+              if (& $has) { break }
+            }
+          }
+          if (-not (& $has)) { Write-Warning "As bibliotecas UWP do C++ nao foram encontradas; o build pode falhar." }
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Escrever os fontes
+        shell: pwsh
+        run: |
+          $ver = "1.0.$($env:GITHUB_RUN_NUMBER).0"
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force src, layout\Assets, out | Out-Null
+
+          @'
+          #include <windows.h>
+          #include <d3d12.h>
+          #include <dxgi1_6.h>
+          #include <wrl/client.h>
+          #include <winrt/Windows.Foundation.h>
+          #include <winrt/Windows.ApplicationModel.h>
+          #include <winrt/Windows.ApplicationModel.Core.h>
+          #include <winrt/Windows.UI.Core.h>
+          #include <winrt/Windows.Storage.h>
+          #include <winrt/Windows.System.h>
+          #include <winrt/Windows.Gaming.Input.h>
+          #include <cstdarg>
+          #include <cstdio>
+          #include <string>
+          #include <thread>
+          #include <vector>
+
+          using namespace winrt;
+          using namespace Windows::ApplicationModel::Core;
+          using namespace Windows::UI::Core;
+          using Microsoft::WRL::ComPtr;
+
+          static FILE* g_log = nullptr;
+
+          static void L(const char* fmt, ...) {
+              char buf[1024];
+              va_list ap;
+              va_start(ap, fmt);
+              vsnprintf(buf, sizeof buf, fmt, ap);
+              va_end(ap);
+              OutputDebugStringA(buf);
+              OutputDebugStringA("\n");
+              if (g_log) { fputs(buf, g_log); fputc('\n', g_log); fflush(g_log); }
+          }
+
+          static unsigned long long MB(unsigned long long b) { return b >> 20; }
+
+          static unsigned long long AppUsage() {
+              try { return Windows::System::MemoryManager::AppMemoryUsage(); } catch (...) { return 0; }
+          }
+
+          static void ProbeSystem() {
+              L("-- sistema --");
+              try {
+                  auto v = Windows::ApplicationModel::Package::Current().Id().Version();
+                  L("versao do pacote: %u.%u.%u.%u", (unsigned)v.Major, (unsigned)v.Minor, (unsigned)v.Build, (unsigned)v.Revision);
+              } catch (...) { L("versao do pacote: indisponivel"); }
+              SYSTEM_INFO si;
+              GetNativeSystemInfo(&si);
+              L("processadores logicos: %lu, pagina: %lu, enderecos do app: %p ate %p",
+                si.dwNumberOfProcessors, si.dwPageSize, si.lpMinimumApplicationAddress, si.lpMaximumApplicationAddress);
+              MEMORYSTATUSEX ms{};
+              ms.dwLength = sizeof ms;
+              if (GlobalMemoryStatusEx(&ms))
+                  L("RAM fisica: %llu MB total, %llu MB livre; virtual: %llu MB total, %llu MB livre",
+                    MB(ms.ullTotalPhys), MB(ms.ullAvailPhys), MB(ms.ullTotalVirtual), MB(ms.ullAvailVirtual));
+              try {
+                  using Windows::System::MemoryManager;
+                  L("memoria do app: uso %llu MB, limite %llu MB",
+                    MB(MemoryManager::AppMemoryUsage()), MB(MemoryManager::AppMemoryUsageLimit()));
+              } catch (hresult_error const& e) { L("MemoryManager falhou: 0x%08X", (unsigned)e.code()); }
+          }
+
+          static void ProbeVirtual() {
+              L("-- reserva de memoria virtual --");
+              const unsigned long long GB = 1ull << 30;
+              const unsigned long long sizes[] = { 512, 256, 128, 64, 32, 16, 8, 4 };
+              for (auto s : sizes) {
+                  void* p = VirtualAlloc(nullptr, s * GB, MEM_RESERVE, PAGE_NOACCESS);
+                  if (p) { L("reservar %llu GB: OK", s); VirtualFree(p, 0, MEM_RELEASE); }
+                  else   { L("reservar %llu GB: FALHOU (erro %lu)", s, GetLastError()); }
+              }
+              void* x = VirtualAlloc(nullptr, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+              L("memoria executavel (RWX): %s", x ? "permitida" : "bloqueada");
+              if (x) VirtualFree(x, 0, MEM_RELEASE);
+          }
+
+          template <class T>
+          static bool Feat(ID3D12Device* d, D3D12_FEATURE f, T& v, const char* name) {
+              HRESULT hr = d->CheckFeatureSupport(f, &v, sizeof(T));
+              if (FAILED(hr)) L("  %s: nao suportado (0x%08X)", name, (unsigned)hr);
+              return SUCCEEDED(hr);
+          }
+
+          static void ProbeD3D12() {
+              L("-- Direct3D 12 --");
+              ComPtr<IDXGIFactory4> fac;
+              HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&fac));
+              L("CreateDXGIFactory2: 0x%08X", (unsigned)hr);
+              if (FAILED(hr)) return;
+              for (UINT i = 0;; ++i) {
+                  ComPtr<IDXGIAdapter1> ad;
+                  if (fac->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+                  DXGI_ADAPTER_DESC1 d{};
+                  ad->GetDesc1(&d);
+                  L("adaptador %u: %ls (vendor 0x%04X, device 0x%04X, flags 0x%X)", i, d.Description, d.VendorId, d.DeviceId, d.Flags);
+                  L("  VRAM dedicada %llu MB, memoria de sistema dedicada %llu MB, compartilhada %llu MB",
+                    MB(d.DedicatedVideoMemory), MB(d.DedicatedSystemMemory), MB(d.SharedSystemMemory));
+
+                  ComPtr<ID3D12Device> dev;
+                  const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                  int got = 0;
+                  for (auto fl : levels) {
+                      hr = D3D12CreateDevice(ad.Get(), fl, IID_PPV_ARGS(&dev));
+                      if (SUCCEEDED(hr)) { got = (int)fl; break; }
+                  }
+                  if (!got) { L("  D3D12CreateDevice falhou (0x%08X)", (unsigned)hr); continue; }
+                  L("  feature level maximo: 0x%X", got);
+
+                  D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS, o, "OPTIONS"))
+                      L("  resource binding tier %d, tiled tier %d, heap tier %d, double %d",
+                        (int)o.ResourceBindingTier, (int)o.TiledResourcesTier, (int)o.ResourceHeapTier, (int)o.DoublePrecisionFloatShaderOps);
+                  D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1{};
+                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS1, o1, "OPTIONS1"))
+                      L("  wave ops %d, lanes %u-%u, int64 %d", (int)o1.WaveOps, o1.WaveLaneCountMin, o1.WaveLaneCountMax, (int)o1.Int64ShaderOps);
+                  D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
+                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS4, o4, "OPTIONS4"))
+                      L("  shader 16 bits nativo: %d", (int)o4.Native16BitShaderOpsSupported);
+                  D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
+                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS5, o5, "OPTIONS5"))
+                      L("  raytracing tier %d", (int)o5.RaytracingTier);
+                  D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6{};
+                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS6, o6, "OPTIONS6"))
+                      L("  variable rate shading tier %d", (int)o6.VariableShadingRateTier);
+                  D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
+                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS7, o7, "OPTIONS7"))
+                      L("  MESH SHADER tier %d, sampler feedback tier %d", (int)o7.MeshShaderTier, (int)o7.SamplerFeedbackTier);
+                  D3D12_FEATURE_DATA_ARCHITECTURE1 ar{};
+                  ar.NodeIndex = 0;
+                  if (Feat(dev.Get(), D3D12_FEATURE_ARCHITECTURE1, ar, "ARCHITECTURE1"))
+                      L("  UMA %d, UMA coerente %d, tile-based %d, isolated MMU %d",
+                        (int)ar.UMA, (int)ar.CacheCoherentUMA, (int)ar.TileBasedRenderer, (int)ar.IsolatedMMU);
+                  for (int sm = 0x67; sm >= 0x60; --sm) {
+                      D3D12_FEATURE_DATA_SHADER_MODEL s{};
+                      s.HighestShaderModel = (D3D_SHADER_MODEL)sm;
+                      if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &s, sizeof s))) {
+                          L("  shader model maximo: 0x%X", (int)s.HighestShaderModel);
+                          break;
+                      }
+                  }
+                  D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+                  fs.Format = DXGI_FORMAT_BC7_UNORM;
+                  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)))
+                      L("  textura BC7: %s", (fs.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) ? "sim" : "nao");
+
+                  ComPtr<IDXGIAdapter3> a3;
+                  if (SUCCEEDED(ad.As(&a3))) {
+                      DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+                      if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)))
+                          L("  orcamento local: %llu MB, em uso %llu MB, reservavel %llu MB", MB(mi.Budget), MB(mi.CurrentUsage), MB(mi.AvailableForReservation));
+                      if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mi)))
+                          L("  orcamento nao local: %llu MB, em uso %llu MB", MB(mi.Budget), MB(mi.CurrentUsage));
+                  }
+
+                  // Memoria do host usada no lugar pela GPU (o jogo precisa disso).
+                  ComPtr<ID3D12Device3> d3;
+                  if (SUCCEEDED(dev.As(&d3))) {
+                      const unsigned long long sizesMB[] = { 64, 1024 };
+                      for (auto smb : sizesMB) {
+                          void* mem = VirtualAlloc(nullptr, smb << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                          if (!mem) { L("  heap do host %llu MB: nao deu para alocar", smb); continue; }
+                          ComPtr<ID3D12Heap> h;
+                          hr = d3->OpenExistingHeapFromAddress(mem, IID_PPV_ARGS(&h));
+                          L("  OpenExistingHeapFromAddress %llu MB: 0x%08X", smb, (unsigned)hr);
+                          if (SUCCEEDED(hr)) {
+                              D3D12_RESOURCE_DESC bd{};
+                              bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                              bd.Width = 65536; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+                              bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+                              bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                              ComPtr<ID3D12Resource> res;
+                              hr = dev->CreatePlacedResource(h.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res));
+                              L("  buffer posicionado nesse heap: 0x%08X", (unsigned)hr);
+                          }
+                          h.Reset();
+                          VirtualFree(mem, 0, MEM_RELEASE);
+                      }
+                  } else {
+                      L("  ID3D12Device3 indisponivel (sem OpenExistingHeapFromAddress)");
+                  }
+
+                  // Quanta memoria de GPU da para pedir (heaps de 1 GB).
+                  std::vector<ComPtr<ID3D12Heap>> heaps;
+                  for (int gb = 1; gb <= 9; ++gb) {
+                      D3D12_HEAP_DESC hd{};
+                      hd.SizeInBytes = 1ull << 30;
+                      hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+                      hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+                      ComPtr<ID3D12Heap> h;
+                      hr = dev->CreateHeap(&hd, IID_PPV_ARGS(&h));
+                      if (FAILED(hr)) { L("  heap de GPU #%d GB: FALHOU (0x%08X)", gb, (unsigned)hr); break; }
+                      heaps.push_back(h);
+                      L("  heap de GPU: %d GB criados", gb);
+                  }
+              }
+          }
+
+          static void ProbeGamepad() {
+              L("-- controle --");
+              try {
+                  auto pads = Windows::Gaming::Input::Gamepad::Gamepads();
+                  L("gamepads conectados: %u", (unsigned)pads.Size());
+              } catch (hresult_error const& e) { L("Gamepad falhou: 0x%08X", (unsigned)e.code()); }
+          }
+
+          static void ProbeCommit() {
+              L("-- commit e uso real de memoria (pode encerrar o app no limite) --");
+              const unsigned long long step = 256ull << 20;
+              unsigned char* base = (unsigned char*)VirtualAlloc(nullptr, 8ull << 30, MEM_RESERVE, PAGE_NOACCESS);
+              if (!base) { L("nao deu para reservar 8 GB"); return; }
+              for (unsigned long long off = 0; off < (7ull << 30); off += step) {
+                  void* p = VirtualAlloc(base + off, step, MEM_COMMIT, PAGE_READWRITE);
+                  if (!p) { L("commit falhou em %llu MB (erro %lu)", MB(off), GetLastError()); break; }
+                  for (unsigned long long i = 0; i < step; i += 4096) base[off + i] = 1;
+                  L("commit e escrita ate %llu MB (uso do app %llu MB)", MB(off + step), MB(AppUsage()));
+              }
+              VirtualFree(base, 0, MEM_RELEASE);
+          }
+
+          static void RunProbe() {
+              init_apartment();
+              try {
+                  std::wstring path = std::wstring(Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
+                  _wfopen_s(&g_log, path.c_str(), L"w");
+              } catch (...) {}
+              L("=== Xbox probe ===");
+              ProbeSystem();
+              ProbeVirtual();
+              ProbeD3D12();
+              ProbeGamepad();
+              ProbeCommit();
+              L("=== fim ===");
+          }
+
+          struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
+              IFrameworkView CreateView() { return *this; }
+              void Initialize(CoreApplicationView const&) {}
+              void Load(hstring const&) {}
+              void Uninitialize() {}
+              void SetWindow(CoreWindow const&) {}
+              void Run() {
+                  CoreWindow window = CoreWindow::GetForCurrentThread();
+                  window.Activate();
+                  std::thread(RunProbe).detach();
+                  window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessUntilQuit);
+              }
+          };
+
+          int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+              CoreApplication::Run(make<App>());
+              return 0;
+          }
+          '@ | Set-Content -Path src\App.cpp -Encoding utf8NoBOM
+
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+            <ItemGroup Label="ProjectConfigurations">
+              <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+            </ItemGroup>
+            <PropertyGroup Label="Globals">
+              <ProjectGuid>{8E1D0B9A-5C3F-4F52-9B0A-1A2B3C4D5E6F}</ProjectGuid>
+              <Keyword>DirectXApp</Keyword>
+              <RootNamespace>Probe</RootNamespace>
+              <DefaultLanguage>en-US</DefaultLanguage>
+              <MinimumVisualStudioVersion>17.0</MinimumVisualStudioVersion>
+              <AppContainerApplication>true</AppContainerApplication>
+              <ApplicationType>Windows Store</ApplicationType>
+              <ApplicationTypeRevision>10.0</ApplicationTypeRevision>
+              <WindowsTargetPlatformMinVersion>10.0.17763.0</WindowsTargetPlatformMinVersion>
+            </PropertyGroup>
+            <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+            <PropertyGroup Label="Configuration">
+              <ConfigurationType>Application</ConfigurationType>
+              <PlatformToolset>v143</PlatformToolset>
+              <UseDebugLibraries>false</UseDebugLibraries>
+            </PropertyGroup>
+            <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+            <PropertyGroup>
+              <AppxPackage>false</AppxPackage>
+              <GenerateAppxPackageOnBuild>false</GenerateAppxPackageOnBuild>
+            </PropertyGroup>
+            <ItemDefinitionGroup>
+              <ClCompile>
+                <LanguageStandard>stdcpp17</LanguageStandard>
+                <ExceptionHandling>Sync</ExceptionHandling>
+                <WarningLevel>Level3</WarningLevel>
+                <Optimization>MaxSpeed</Optimization>
+                <AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions>
+              </ClCompile>
+              <Link>
+                <AdditionalDependencies>d3d12.lib;dxgi.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+              </Link>
+            </ItemDefinitionGroup>
+            <ItemGroup>
+              <ClCompile Include="src\App.cpp" />
+            </ItemGroup>
+            <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+          </Project>
+          '@ | Set-Content -Path Probe.vcxproj -Encoding utf8NoBOM
+
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+                   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+                   IgnorableNamespaces="uap">
+            <Identity Name="LongshotXboxProbe" Publisher="CN=LongshotXbox" Version="__VERSION__" ProcessorArchitecture="x64" />
+            <Properties>
+              <DisplayName>Longshot Xbox Probe</DisplayName>
+              <PublisherDisplayName>LongshotXbox</PublisherDisplayName>
+              <Logo>Assets\StoreLogo.png</Logo>
+            </Properties>
+            <Dependencies>
+              <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.19041.0" />
+              <PackageDependency Name="Microsoft.VCLibs.140.00" MinVersion="14.0.24217.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+            </Dependencies>
+            <Resources>
+              <Resource Language="en-us" />
+            </Resources>
+            <Applications>
+              <Application Id="App" Executable="Probe.exe" EntryPoint="Probe.App">
+                <uap:VisualElements DisplayName="Longshot Xbox Probe" Description="Mede o que o dev mode do Xbox permite"
+                                    BackgroundColor="#1f6f3c"
+                                    Square150x150Logo="Assets\Square150x150Logo.png"
+                                    Square44x44Logo="Assets\Square44x44Logo.png">
+                  <uap:SplashScreen Image="Assets\SplashScreen.png" />
+                </uap:VisualElements>
+              </Application>
+            </Applications>
+          </Package>
+          '@ | Set-Content -Path layout\AppxManifest.xml -Encoding utf8NoBOM
+
+          (Get-Content layout\AppxManifest.xml -Raw).Replace('__VERSION__', $ver) | Set-Content -Path layout\AppxManifest.xml -Encoding utf8NoBOM
+
+          # PNG de 1x1 usado para todos os icones (so para o pacote ser valido).
+          $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')
+          foreach ($n in 'StoreLogo.png','Square44x44Logo.png','Square150x150Logo.png','SplashScreen.png') {
+            [IO.File]::WriteAllBytes("layout\Assets\$n", $png)
+          }
+
+      - name: Certificado de assinatura
+        shell: pwsh
+        run: |
+          $pfx = "$PWD\signing.pfx"
+          if ($env:CERT_PFX_BASE64) {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+            $pw = $env:CERT_PASSWORD
+            "STABLE_CERT=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Warning "Segredos CERT_PFX_BASE64/CERT_PASSWORD ausentes: usando certificado temporario. Cada build tera uma assinatura diferente e o Xbox pode exigir desinstalar o app antigo."
+            $c = New-SelfSignedCertificate -Type Custom -Subject "CN=LongshotXbox" -KeyUsage DigitalSignature -FriendlyName "LongshotXbox" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+            $pw = "temporario"
+            Export-PfxCertificate -Cert $c -FilePath $pfx -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
+            "STABLE_CERT=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          "PFX_PASSWORD=$pw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $pw)
+          Write-Host "Assunto do certificado: $($cert.Subject)"
+          if ($cert.Subject -ne "CN=LongshotXbox") { throw "O assunto do certificado precisa ser exatamente CN=LongshotXbox (e o Publisher do manifesto)." }
+          [IO.File]::WriteAllBytes("$PWD\out\LongshotXbox.cer", $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+
+      - name: Compilar
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
+                 Where-Object Name -match '^10\.0\.\d+\.0$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
+          Write-Host "Windows SDK: $sdk"
+          msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$sdk "/p:OutDir=$PWD\bin\"
+          if ($LASTEXITCODE -ne 0) { throw "msbuild falhou ($LASTEXITCODE)" }
+          Copy-Item bin\Probe.exe layout\Probe.exe
+
+      - name: Empacotar e assinar
+        shell: pwsh
+        run: |
+          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $tool = { param($n) Get-ChildItem $kit -Recurse -Filter $n | Where-Object FullName -like '*\x64\*' | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName }
+          $makeappx = & $tool 'makeappx.exe'
+          $signtool = & $tool 'signtool.exe'
+          $appx = "out\LongshotXboxProbe_$($env:VERSION)_x64.appx"
+          & $makeappx pack /d layout /p $appx /o
+          if ($LASTEXITCODE -ne 0) { throw "makeappx falhou" }
+          & $signtool sign /fd SHA256 /f signing.pfx /p $env:PFX_PASSWORD $appx
+          if ($LASTEXITCODE -ne 0) { throw "signtool falhou" }
+          $vc = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft SDKs\Windows Kits\10\ExtensionSDKs\Microsoft.VCLibs" -Recurse -Filter "Microsoft.VCLibs.x64.14.00.appx" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($vc) { New-Item -ItemType Directory -Force out\Dependencies | Out-Null; Copy-Item $vc.FullName out\Dependencies\ }
+          else { Write-Warning "VCLibs nao encontrado no SDK; instale-o no Xbox por outro meio se o app pedir." }
+          "## Xbox probe $($env:VERSION)`nCertificado estavel: $($env:STABLE_CERT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-probe-${{ env.VERSION }}
+          path: out
