@@ -424,7 +424,7 @@ jobs:
           Write-Host "Windows SDK: $sdk"
           msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$sdk "/p:OutDir=$PWD\bin\"
           if ($LASTEXITCODE -ne 0) { throw "msbuild falhou ($LASTEXITCODE)" }
-          Copy-Item bin\Probe.exe layout\Probe.exe
+          Copy-Item bin\Probe\Probe.exe layout\Probe.exe
 
       - name: Empacotar e assinar
         shell: pwsh
