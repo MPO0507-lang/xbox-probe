@@ -1,14 +1,5 @@
 name: Xbox probe
 
-# Compila um app UWP minimo (sem nada do jogo) que mede o que o dev mode do Xbox
-# realmente permite: reserva de memoria virtual, memoria do app, Direct3D 12
-# (mesh shaders, binding tier, heap a partir de memoria do host) e controle.
-# O resultado fica em probe.txt, dentro dos arquivos do app (Device Portal).
-#
-# Atualizacao sem desinstalar: o nome e o publisher do pacote nunca mudam, a
-# versao sobe a cada execucao (1.0.<numero da execucao>.0) e o pacote e assinado
-# sempre pelo mesmo certificado (segredos CERT_PFX_BASE64 e CERT_PASSWORD).
-
 on:
   workflow_dispatch:
 
@@ -49,6 +40,9 @@ jobs:
 
           @'
           #include <windows.h>
+          #include <d3d11_3.h>
+          #include <d2d1_3.h>
+          #include <dwrite_3.h>
           #include <d3d12.h>
           #include <dxgi1_6.h>
           #include <wrl/client.h>
@@ -58,10 +52,16 @@ jobs:
           #include <winrt/Windows.ApplicationModel.Core.h>
           #include <winrt/Windows.UI.Core.h>
           #include <winrt/Windows.Storage.h>
+          #include <winrt/Windows.Storage.Pickers.h>
+          #include <winrt/Windows.Storage.Streams.h>
           #include <winrt/Windows.System.h>
           #include <winrt/Windows.Gaming.Input.h>
+          #include <algorithm>
+          #include <atomic>
           #include <cstdarg>
           #include <cstdio>
+          #include <cstring>
+          #include <mutex>
           #include <string>
           #include <thread>
           #include <vector>
@@ -69,9 +69,30 @@ jobs:
           using namespace winrt;
           using namespace winrt::Windows::ApplicationModel::Core;
           using namespace winrt::Windows::UI::Core;
+          using namespace winrt::Windows::Gaming::Input;
           using Microsoft::WRL::ComPtr;
 
+          struct RomEntry {
+              std::wstring name;
+              std::wstring fullPath;
+              unsigned long long sizeBytes = 0;
+          };
+
+          static std::mutex g_uiMutex;
+          static std::vector<std::wstring> g_lines;
+          static std::vector<RomEntry> g_roms;
+          static int g_selectedRom = 0;
+          static std::wstring g_statusBanner = L"Aguardando ROM... Use D-Pad para escolher, [A] Carregar, [X] Buscar USB/Arquivo, [Y] Atualizar";
+          static std::atomic<bool> g_busy{ false };
           static FILE* g_log = nullptr;
+
+          static std::wstring ToWide(const char* utf8) {
+              if (!utf8 || !*utf8) return L"";
+              int len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+              std::wstring w(len > 0 ? len - 1 : 0, L'\0');
+              if (len > 1) MultiByteToWideChar(CP_UTF8, 0, utf8, -1, &w[0], len);
+              return w;
+          }
 
           static void L(const char* fmt, ...) {
               char buf[1024];
@@ -82,219 +103,403 @@ jobs:
               OutputDebugStringA(buf);
               OutputDebugStringA("\n");
               if (g_log) { fputs(buf, g_log); fputc('\n', g_log); fflush(g_log); }
+
+              std::lock_guard<std::mutex> lk(g_uiMutex);
+              g_lines.push_back(ToWide(buf));
+              if (g_lines.size() > 26) {
+                  g_lines.erase(g_lines.begin(), g_lines.begin() + (g_lines.size() - 26));
+              }
+          }
+
+          static void SetBanner(const std::wstring& msg) {
+              std::lock_guard<std::mutex> lk(g_uiMutex);
+              g_statusBanner = msg;
           }
 
           static unsigned long long MB(unsigned long long b) { return b >> 20; }
 
-          static unsigned long long AppUsage() {
-              try { return winrt::Windows::System::MemoryManager::AppMemoryUsage(); } catch (...) { return 0; }
+          static bool HasRomExtension(const std::wstring& filename) {
+              auto pos = filename.find_last_of(L'.');
+              if (pos == std::wstring::npos) return false;
+              std::wstring ext = filename.substr(pos);
+              std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+              return (ext == L".z64" || ext == L".n64" || ext == L".v64" || ext == L".rom" || ext == L".bin");
           }
 
-          static void ProbeSystem() {
-              L("-- sistema --");
+          static void ScanLocalFolder() {
+              std::vector<RomEntry> found;
               try {
-                  auto v = winrt::Windows::ApplicationModel::Package::Current().Id().Version();
-                  L("versao do pacote: %u.%u.%u.%u", (unsigned)v.Major, (unsigned)v.Minor, (unsigned)v.Build, (unsigned)v.Revision);
-              } catch (...) { L("versao do pacote: indisponivel"); }
-              SYSTEM_INFO si;
+                  std::wstring folder = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
+                  std::wstring pattern = folder + L"\\*";
+                  WIN32_FIND_DATAW fd{};
+                  HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+                  if (hFind != INVALID_HANDLE_VALUE) {
+                      do {
+                          if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                              std::wstring name = fd.cFileName;
+                              if (HasRomExtension(name)) {
+                                  ULARGE_INTEGER sz{};
+                                  sz.LowPart = fd.nFileSizeLow;
+                                  sz.HighPart = fd.nFileSizeHigh;
+                                  found.push_back({ name, folder + L"\\" + name, sz.QuadPart });
+                              }
+                          }
+                      } while (FindNextFileW(hFind, &fd));
+                      FindClose(hFind);
+                  }
+              } catch (...) {}
+
+              std::lock_guard<std::mutex> lk(g_uiMutex);
+              g_roms = std::move(found);
+              if (g_selectedRom >= (int)g_roms.size()) g_selectedRom = 0;
+          }
+
+          static void InspectAndLoadRom(const std::wstring& path, const std::wstring& displayName) {
+              g_busy = true;
+              SetBanner(L"Carregando ROM: " + displayName + L"...");
+              L("=== Validando ROM: %ls ===", displayName.c_str());
+
+              FILE* f = nullptr;
+              if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
+                  L("ERRO: nao foi possivel abrir o arquivo da ROM.");
+                  SetBanner(L"Erro ao abrir ROM. Verifique permissoes ou tente copiar para LocalState.");
+                  g_busy = false;
+                  return;
+              }
+
+              _fseeki64(f, 0, SEEK_END);
+              long long size = _ftelli64(f);
+              _fseeki64(f, 0, SEEK_SET);
+              L("Tamanho do arquivo: %lld bytes (%.2f MB)", size, size / (1024.0 * 1024.0));
+
+              if (size < 64) {
+                  fclose(f);
+                  L("ERRO: arquivo muito pequeno para ser uma ROM valida.");
+                  SetBanner(L"Arquivo invalido (muito pequeno).");
+                  g_busy = false;
+                  return;
+              }
+
+              unsigned char header[64]{};
+              fread(header, 1, 64, f);
+
+              unsigned int magic = (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
+              const char* format = "Desconhecido";
+              if (magic == 0x80371240) format = "Big-Endian (.z64 - nativo)";
+              else if (magic == 0x37804012) format = "Byte-Swapped (.v64 - precisa swap)";
+              else if (magic == 0x40123780) format = "Little-Endian (.n64 - precisa swap)";
+
+              L("Magic bytes: 0x%08X -> Formato: %s", magic, format);
+
+              // Aloca a ROM inteira na RAM para testar se o Dev Mode aguenta sem problemas
+              void* romBuffer = VirtualAlloc(nullptr, (size_t)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+              if (!romBuffer) {
+                  fclose(f);
+                  L("ERRO: falha ao alocar %lld bytes na RAM (erro %lu)", size, GetLastError());
+                  SetBanner(L"Falha de memoria ao carregar a ROM.");
+                  g_busy = false;
+                  return;
+              }
+
+              _fseeki64(f, 0, SEEK_SET);
+              size_t readBytes = fread(romBuffer, 1, (size_t)size, f);
+              fclose(f);
+
+              L("ROM carregada na RAM com sucesso: %zu bytes em %p", readBytes, romBuffer);
+              SetBanner(L"ROM carregada com sucesso! (" + displayName + L") - Pronto para iniciar engine.");
+
+              // Mantem alocada por 2 segundos para validar estabilidade e libera em seguida
+              Sleep(2000);
+              VirtualFree(romBuffer, 0, MEM_RELEASE);
+              L("Buffer de teste liberado.");
+              g_busy = false;
+          }
+
+          static void ProbeHardwareSummary() {
+              L("=== Diagnostico Inicial Xbox Dev Mode ===");
+              SYSTEM_INFO si{};
               GetNativeSystemInfo(&si);
-              L("processadores logicos: %lu, pagina: %lu, enderecos do app: %p ate %p",
-                si.dwNumberOfProcessors, si.dwPageSize, si.lpMinimumApplicationAddress, si.lpMaximumApplicationAddress);
-              MEMORYSTATUSEX ms{};
-              ms.dwLength = sizeof ms;
-              if (GlobalMemoryStatusEx(&ms))
-                  L("RAM fisica: %llu MB total, %llu MB livre; virtual: %llu MB total, %llu MB livre",
-                    MB(ms.ullTotalPhys), MB(ms.ullAvailPhys), MB(ms.ullTotalVirtual), MB(ms.ullAvailVirtual));
+              L("CPUs logicas: %lu | Pagina: %lu bytes", si.dwNumberOfProcessors, si.dwPageSize);
+
               try {
                   using winrt::Windows::System::MemoryManager;
-                  L("memoria do app: uso %llu MB, limite %llu MB",
+                  L("RAM do App: %llu MB usados / %llu MB limite",
                     MB(MemoryManager::AppMemoryUsage()), MB(MemoryManager::AppMemoryUsageLimit()));
-              } catch (hresult_error const& e) { L("MemoryManager falhou: 0x%08X", (unsigned)e.code()); }
-          }
-
-          static void ProbeVirtual() {
-              L("-- reserva de memoria virtual --");
-              const unsigned long long GB = 1ull << 30;
-              const unsigned long long sizes[] = { 512, 256, 128, 64, 32, 16, 8, 4 };
-              for (auto s : sizes) {
-                  void* p = VirtualAlloc(nullptr, s * GB, MEM_RESERVE, PAGE_NOACCESS);
-                  if (p) { L("reservar %llu GB: OK", s); VirtualFree(p, 0, MEM_RELEASE); }
-                  else   { L("reservar %llu GB: FALHOU (erro %lu)", s, GetLastError()); }
-              }
-              void* x = VirtualAlloc(nullptr, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-              L("memoria executavel (RWX): %s", x ? "permitida" : "bloqueada");
-              if (x) VirtualFree(x, 0, MEM_RELEASE);
-          }
-
-          template <class T>
-          static bool Feat(ID3D12Device* d, D3D12_FEATURE f, T& v, const char* name) {
-              HRESULT hr = d->CheckFeatureSupport(f, &v, sizeof(T));
-              if (FAILED(hr)) L("  %s: nao suportado (0x%08X)", name, (unsigned)hr);
-              return SUCCEEDED(hr);
-          }
-
-          static void ProbeD3D12() {
-              L("-- Direct3D 12 --");
-              ComPtr<IDXGIFactory4> fac;
-              HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&fac));
-              L("CreateDXGIFactory2: 0x%08X", (unsigned)hr);
-              if (FAILED(hr)) return;
-              for (UINT i = 0;; ++i) {
-                  ComPtr<IDXGIAdapter1> ad;
-                  if (fac->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
-                  DXGI_ADAPTER_DESC1 d{};
-                  ad->GetDesc1(&d);
-                  L("adaptador %u: %ls (vendor 0x%04X, device 0x%04X, flags 0x%X)", i, d.Description, d.VendorId, d.DeviceId, d.Flags);
-                  L("  VRAM dedicada %llu MB, memoria de sistema dedicada %llu MB, compartilhada %llu MB",
-                    MB(d.DedicatedVideoMemory), MB(d.DedicatedSystemMemory), MB(d.SharedSystemMemory));
-
-                  ComPtr<ID3D12Device> dev;
-                  const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-                  int got = 0;
-                  for (auto fl : levels) {
-                      hr = D3D12CreateDevice(ad.Get(), fl, IID_PPV_ARGS(&dev));
-                      if (SUCCEEDED(hr)) { got = (int)fl; break; }
-                  }
-                  if (!got) { L("  D3D12CreateDevice falhou (0x%08X)", (unsigned)hr); continue; }
-                  L("  feature level maximo: 0x%X", got);
-
-                  D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
-                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS, o, "OPTIONS"))
-                      L("  resource binding tier %d, tiled tier %d, heap tier %d, double %d",
-                        (int)o.ResourceBindingTier, (int)o.TiledResourcesTier, (int)o.ResourceHeapTier, (int)o.DoublePrecisionFloatShaderOps);
-                  D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1{};
-                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS1, o1, "OPTIONS1"))
-                      L("  wave ops %d, lanes %u-%u, int64 %d", (int)o1.WaveOps, o1.WaveLaneCountMin, o1.WaveLaneCountMax, (int)o1.Int64ShaderOps);
-                  D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
-                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS4, o4, "OPTIONS4"))
-                      L("  shader 16 bits nativo: %d", (int)o4.Native16BitShaderOpsSupported);
-                  D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
-                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS5, o5, "OPTIONS5"))
-                      L("  raytracing tier %d", (int)o5.RaytracingTier);
-                  D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6{};
-                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS6, o6, "OPTIONS6"))
-                      L("  variable rate shading tier %d", (int)o6.VariableShadingRateTier);
-                  D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
-                  if (Feat(dev.Get(), D3D12_FEATURE_D3D12_OPTIONS7, o7, "OPTIONS7"))
-                      L("  MESH SHADER tier %d, sampler feedback tier %d", (int)o7.MeshShaderTier, (int)o7.SamplerFeedbackTier);
-                  D3D12_FEATURE_DATA_ARCHITECTURE1 ar{};
-                  ar.NodeIndex = 0;
-                  if (Feat(dev.Get(), D3D12_FEATURE_ARCHITECTURE1, ar, "ARCHITECTURE1"))
-                      L("  UMA %d, UMA coerente %d, tile-based %d, isolated MMU %d",
-                        (int)ar.UMA, (int)ar.CacheCoherentUMA, (int)ar.TileBasedRenderer, (int)ar.IsolatedMMU);
-                  for (int sm = 0x67; sm >= 0x60; --sm) {
-                      D3D12_FEATURE_DATA_SHADER_MODEL s{};
-                      s.HighestShaderModel = (D3D_SHADER_MODEL)sm;
-                      if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &s, sizeof s))) {
-                          L("  shader model maximo: 0x%X", (int)s.HighestShaderModel);
-                          break;
-                      }
-                  }
-                  D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
-                  fs.Format = DXGI_FORMAT_BC7_UNORM;
-                  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)))
-                      L("  textura BC7: %s", (fs.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) ? "sim" : "nao");
-
-                  ComPtr<IDXGIAdapter3> a3;
-                  if (SUCCEEDED(ad.As(&a3))) {
-                      DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
-                      if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)))
-                          L("  orcamento local: %llu MB, em uso %llu MB, reservavel %llu MB", MB(mi.Budget), MB(mi.CurrentUsage), MB(mi.AvailableForReservation));
-                      if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mi)))
-                          L("  orcamento nao local: %llu MB, em uso %llu MB", MB(mi.Budget), MB(mi.CurrentUsage));
-                  }
-
-                  // Memoria do host usada no lugar pela GPU (o jogo precisa disso).
-                  ComPtr<ID3D12Device3> d3;
-                  if (SUCCEEDED(dev.As(&d3))) {
-                      const unsigned long long sizesMB[] = { 64, 1024 };
-                      for (auto smb : sizesMB) {
-                          void* mem = VirtualAlloc(nullptr, smb << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                          if (!mem) { L("  heap do host %llu MB: nao deu para alocar", smb); continue; }
-                          ComPtr<ID3D12Heap> h;
-                          hr = d3->OpenExistingHeapFromAddress(mem, IID_PPV_ARGS(&h));
-                          L("  OpenExistingHeapFromAddress %llu MB: 0x%08X", smb, (unsigned)hr);
-                          if (SUCCEEDED(hr)) {
-                              D3D12_RESOURCE_DESC bd{};
-                              bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                              bd.Width = 65536; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
-                              bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
-                              bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                              ComPtr<ID3D12Resource> res;
-                              hr = dev->CreatePlacedResource(h.Get(), 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res));
-                              L("  buffer posicionado nesse heap: 0x%08X", (unsigned)hr);
-                          }
-                          h.Reset();
-                          VirtualFree(mem, 0, MEM_RELEASE);
-                      }
-                  } else {
-                      L("  ID3D12Device3 indisponivel (sem OpenExistingHeapFromAddress)");
-                  }
-
-                  // Quanta memoria de GPU da para pedir (heaps de 1 GB).
-                  std::vector<ComPtr<ID3D12Heap>> heaps;
-                  for (int gb = 1; gb <= 9; ++gb) {
-                      D3D12_HEAP_DESC hd{};
-                      hd.SizeInBytes = 1ull << 30;
-                      hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-                      hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-                      ComPtr<ID3D12Heap> h;
-                      hr = dev->CreateHeap(&hd, IID_PPV_ARGS(&h));
-                      if (FAILED(hr)) { L("  heap de GPU #%d GB: FALHOU (0x%08X)", gb, (unsigned)hr); break; }
-                      heaps.push_back(h);
-                      L("  heap de GPU: %d GB criados", gb);
-                  }
-              }
-          }
-
-          static void ProbeGamepad() {
-              L("-- controle --");
-              try {
-                  auto pads = winrt::Windows::Gaming::Input::Gamepad::Gamepads();
-                  L("gamepads conectados: %u", (unsigned)pads.Size());
-              } catch (hresult_error const& e) { L("Gamepad falhou: 0x%08X", (unsigned)e.code()); }
-          }
-
-          static void ProbeCommit() {
-              L("-- commit e uso real de memoria (pode encerrar o app no limite) --");
-              const unsigned long long step = 256ull << 20;
-              unsigned char* base = (unsigned char*)VirtualAlloc(nullptr, 8ull << 30, MEM_RESERVE, PAGE_NOACCESS);
-              if (!base) { L("nao deu para reservar 8 GB"); return; }
-              for (unsigned long long off = 0; off < (7ull << 30); off += step) {
-                  void* p = VirtualAlloc(base + off, step, MEM_COMMIT, PAGE_READWRITE);
-                  if (!p) { L("commit falhou em %llu MB (erro %lu)", MB(off), GetLastError()); break; }
-                  for (unsigned long long i = 0; i < step; i += 4096) base[off + i] = 1;
-                  L("commit e escrita ate %llu MB (uso do app %llu MB)", MB(off + step), MB(AppUsage()));
-              }
-              VirtualFree(base, 0, MEM_RELEASE);
-          }
-
-          static void RunProbe() {
-              init_apartment();
-              try {
-                  std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
-                  _wfopen_s(&g_log, path.c_str(), L"w");
               } catch (...) {}
-              L("=== Xbox probe ===");
-              ProbeSystem();
-              ProbeVirtual();
-              ProbeD3D12();
-              ProbeGamepad();
-              ProbeCommit();
-              L("=== fim ===");
+
+              ComPtr<IDXGIFactory4> fac;
+              if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
+                  ComPtr<IDXGIAdapter1> ad;
+                  if (SUCCEEDED(fac->EnumAdapters1(0, &ad))) {
+                      DXGI_ADAPTER_DESC1 d{};
+                      ad->GetDesc1(&d);
+                      L("GPU: %ls (VRAM: %llu MB | Compartilhada: %llu MB)",
+                        d.Description, MB(d.DedicatedVideoMemory), MB(d.SharedSystemMemory));
+
+                      ComPtr<ID3D12Device> dev;
+                      if (SUCCEEDED(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
+                          D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
+                          if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7)))) {
+                              L("Direct3D 12 OK | Mesh Shaders Tier: %d", (int)o7.MeshShaderTier);
+                          }
+                      }
+                  }
+              }
+
+              try {
+                  std::wstring path = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
+                  L("Pasta LocalState: %ls", path.c_str());
+              } catch (...) {}
           }
 
           struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
+              CoreWindow m_window{ nullptr };
+              ComPtr<ID3D11Device> m_d3dDevice;
+              ComPtr<ID3D11DeviceContext> m_d3dContext;
+              ComPtr<IDXGISwapChain1> m_swapChain;
+              ComPtr<ID2D1Factory3> m_d2dFactory;
+              ComPtr<ID2D1Device2> m_d2dDevice;
+              ComPtr<ID2D1DeviceContext2> m_d2dContext;
+              ComPtr<ID2D1Bitmap1> m_d2dTarget;
+              ComPtr<IDWriteFactory> m_dwriteFactory;
+              ComPtr<IDWriteTextFormat> m_titleFmt;
+              ComPtr<IDWriteTextFormat> m_bodyFmt;
+              ComPtr<ID2D1SolidColorBrush> m_brushBg;
+              ComPtr<ID2D1SolidColorBrush> m_brushCard;
+              ComPtr<ID2D1SolidColorBrush> m_brushAccent;
+              ComPtr<ID2D1SolidColorBrush> m_brushText;
+              ComPtr<ID2D1SolidColorBrush> m_brushMuted;
+
+              GamepadButtons m_prevButtons = GamepadButtons::None;
+              ULONGLONG m_lastNavTick = 0;
+
               IFrameworkView CreateView() { return *this; }
               void Initialize(CoreApplicationView const&) {}
               void Load(hstring const&) {}
               void Uninitialize() {}
-              void SetWindow(CoreWindow const&) {}
+
+              void SetWindow(CoreWindow const& window) {
+                  m_window = window;
+                  InitGraphics();
+              }
+
+              void InitGraphics() {
+                  UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+                  D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                  D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, fls, 2, D3D11_SDK_VERSION, &m_d3dDevice, nullptr, &m_d3dContext);
+
+                  ComPtr<IDXGIDevice> dxgiDevice;
+                  m_d3dDevice.As(&dxgiDevice);
+                  ComPtr<IDXGIAdapter> adapter;
+                  dxgiDevice->GetAdapter(&adapter);
+                  ComPtr<IDXGIFactory2> factory;
+                  adapter->GetParent(IID_PPV_ARGS(&factory));
+
+                  DXGI_SWAP_CHAIN_DESC1 scd{};
+                  scd.Width = 1920;
+                  scd.Height = 1080;
+                  scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                  scd.SampleDesc.Count = 1;
+                  scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                  scd.BufferCount = 2;
+                  scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+
+                  factory->CreateSwapChainForCoreWindow(m_d3dDevice.Get(), winrt::get_unknown(m_window), &scd, nullptr, &m_swapChain);
+
+                  D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&m_d2dFactory));
+                  m_d2dFactory->CreateDevice(dxgiDevice.Get(), &m_d2dDevice);
+                  m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dContext);
+
+                  ComPtr<IDXGISurface> backBuffer;
+                  m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+                  D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                      D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                  m_d2dContext->CreateBitmapFromDxgiSurface(backBuffer.Get(), &bp, &m_d2dTarget);
+                  m_d2dContext->SetTarget(m_d2dTarget.Get());
+
+                  DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), &m_dwriteFactory);
+                  m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 34.0f, L"pt-BR", &m_titleFmt);
+                  m_dwriteFactory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 21.0f, L"pt-BR", &m_bodyFmt);
+
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.08f, 0.11f), &m_brushBg);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.15f, 0.20f), &m_brushCard);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.16f, 0.65f, 0.36f), &m_brushAccent);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.96f, 0.98f), &m_brushText);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.65f, 0.72f, 0.80f), &m_brushMuted);
+              }
+
+              void OpenFilePickerAsync() {
+                  if (g_busy) return;
+                  try {
+                      winrt::Windows::Storage::Pickers::FileOpenPicker picker;
+                      picker.SuggestedStartLocation(winrt::Windows::Storage::Pickers::PickerLocationId::ComputerFolder);
+                      picker.FileTypeFilter().Append(L".z64");
+                      picker.FileTypeFilter().Append(L".n64");
+                      picker.FileTypeFilter().Append(L".v64");
+                      picker.FileTypeFilter().Append(L".rom");
+                      picker.FileTypeFilter().Append(L".bin");
+
+                      auto op = picker.PickSingleFileAsync();
+                      op.Completed([](auto const& asyncOp, auto const& status) {
+                          if (status == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                              auto file = asyncOp.GetResults();
+                              if (file) {
+                                  std::wstring name = file.Name().c_str();
+                                  // Copia para LocalState para acesso direto Win32/C++
+                                  auto localFolder = winrt::Windows::Storage::ApplicationData::Current().LocalFolder();
+                                  auto copyOp = file.CopyAsync(localFolder, file.Name(), winrt::Windows::Storage::NameCollisionOption::ReplaceExisting);
+                                  copyOp.Completed([name](auto const& cOp, auto const& cStatus) {
+                                      if (cStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                                          ScanLocalFolder();
+                                          auto copied = cOp.GetResults();
+                                          std::wstring dest = copied.Path().c_str();
+                                          std::thread([dest, name]() { InspectAndLoadRom(dest, name); }).detach();
+                                      }
+                                  });
+                              }
+                          }
+                      });
+                  } catch (...) {
+                      L("Seletor de arquivos indisponivel neste contexto.");
+                  }
+              }
+
+              void PollGamepad() {
+                  auto pads = Gamepad::Gamepads();
+                  if (pads.Size() == 0) return;
+                  auto reading = pads.GetAt(0).GetCurrentReading();
+                  GamepadButtons pressed = (GamepadButtons)((uint32_t)reading.Buttons & ~(uint32_t)m_prevButtons);
+                  m_prevButtons = reading.Buttons;
+
+                  ULONGLONG now = GetTickCount64();
+                  bool up = ((pressed & GamepadButtons::DPadUp) != GamepadButtons::None) || (reading.LeftThumbstickY > 0.6 && now - m_lastNavTick > 220);
+                  bool down = ((pressed & GamepadButtons::DPadDown) != GamepadButtons::None) || (reading.LeftThumbstickY < -0.6 && now - m_lastNavTick > 220);
+
+                  if (up || down) {
+                      m_lastNavTick = now;
+                      std::lock_guard<std::mutex> lk(g_uiMutex);
+                      if (!g_roms.empty()) {
+                          if (up) g_selectedRom = (g_selectedRom - 1 + (int)g_roms.size()) % (int)g_roms.size();
+                          if (down) g_selectedRom = (g_selectedRom + 1) % (int)g_roms.size();
+                      }
+                  }
+
+                  if ((pressed & GamepadButtons::Y) != GamepadButtons::None) {
+                      ScanLocalFolder();
+                      L("Lista de ROMs atualizada.");
+                  }
+
+                  if ((pressed & GamepadButtons::X) != GamepadButtons::None) {
+                      OpenFilePickerAsync();
+                  }
+
+                  if ((pressed & GamepadButtons::A) != GamepadButtons::None && !g_busy) {
+                      RomEntry chosen;
+                      bool has = false;
+                      {
+                          std::lock_guard<std::mutex> lk(g_uiMutex);
+                          if (!g_roms.empty() && g_selectedRom < (int)g_roms.size()) {
+                              chosen = g_roms[g_selectedRom];
+                              has = true;
+                          }
+                      }
+                      if (has) {
+                          std::thread([chosen]() { InspectAndLoadRom(chosen.fullPath, chosen.name); }).detach();
+                      } else {
+                          SetBanner(L"Nenhuma ROM selecionada. Coloque o .z64 em LocalState ou aperte [X].");
+                      }
+                  }
+              }
+
+              void Render() {
+                  if (!m_d2dContext) return;
+                  m_d2dContext->BeginDraw();
+                  m_d2dContext->Clear(D2D1::ColorF(0.06f, 0.08f, 0.11f));
+
+                  // Cabecalho
+                  m_d2dContext->FillRectangle(D2D1::RectF(40, 30, 1880, 115), m_brushCard.Get());
+                  m_d2dContext->FillRectangle(D2D1::RectF(40, 30, 54, 115), m_brushAccent.Get());
+                  std::wstring header = L"ZELDA OCARINA OF TIME REMAKE - XBOX DEV MODE LAUNCHER";
+                  m_d2dContext->DrawText(header.c_str(), (UINT32)header.size(), m_titleFmt.Get(), D2D1::RectF(75, 48, 1850, 105), m_brushText.Get());
+
+                  // Barra de status / controles
+                  std::wstring bannerCopy;
+                  std::vector<RomEntry> romsCopy;
+                  int selCopy = 0;
+                  std::vector<std::wstring> linesCopy;
+                  {
+                      std::lock_guard<std::mutex> lk(g_uiMutex);
+                      bannerCopy = g_statusBanner;
+                      romsCopy = g_roms;
+                      selCopy = g_selectedRom;
+                      linesCopy = g_lines;
+                  }
+
+                  m_d2dContext->FillRectangle(D2D1::RectF(40, 130, 1880, 185), m_brushCard.Get());
+                  m_d2dContext->DrawText(bannerCopy.c_str(), (UINT32)bannerCopy.size(), m_bodyFmt.Get(), D2D1::RectF(60, 143, 1860, 178), m_brushAccent.Get());
+
+                  // Painel Esquerdo: Lista de ROMs
+                  m_d2dContext->FillRectangle(D2D1::RectF(40, 205, 820, 1030), m_brushCard.Get());
+                  std::wstring leftTitle = L"ROMS ENCONTRADAS (LocalState)  [X] Buscar  [Y] Atualizar";
+                  m_d2dContext->DrawText(leftTitle.c_str(), (UINT32)leftTitle.size(), m_bodyFmt.Get(), D2D1::RectF(60, 220, 800, 260), m_brushText.Get());
+
+                  if (romsCopy.empty()) {
+                      std::wstring emptyMsg = L"Nenhuma ROM (.z64 / .n64 / .v64) encontrada.\n\n"
+                                              L"Como adicionar:\n"
+                                              L"1. Aperte [X] no controle para abrir o seletor\n"
+                                              L"   de arquivos (USB ou armazenamento interno)\n"
+                                              L"2. Ou envie pelo Xbox Device Portal para:\n"
+                                              L"   LocalAppData\\LongshotXboxProbe\\LocalState\n"
+                                              L"   e aperte [Y] para atualizar.";
+                      m_d2dContext->DrawText(emptyMsg.c_str(), (UINT32)emptyMsg.size(), m_bodyFmt.Get(), D2D1::RectF(60, 280, 790, 620), m_brushMuted.Get());
+                  } else {
+                      float y = 275.0f;
+                      for (size_t i = 0; i < romsCopy.size() && i < 14; ++i) {
+                          D2D1_RECT_F itemRect = D2D1::RectF(55, y, 805, y + 46);
+                          if ((int)i == selCopy) {
+                              m_d2dContext->FillRectangle(itemRect, m_brushAccent.Get());
+                          }
+                          wchar_t row[256];
+                          swprintf_s(row, L"%s %ls (%.1f MB)", ((int)i == selCopy ? L">" : L" "), romsCopy[i].name.c_str(), romsCopy[i].sizeBytes / (1024.0 * 1024.0));
+                          m_d2dContext->DrawText(row, (UINT32)wcslen(row), m_bodyFmt.Get(), D2D1::RectF(68, y + 9, 795, y + 40), m_brushText.Get());
+                          y += 52.0f;
+                      }
+                  }
+
+                  // Painel Direito: Log e Diagnostico
+                  m_d2dContext->FillRectangle(D2D1::RectF(845, 205, 1880, 1030), m_brushCard.Get());
+                  std::wstring rightTitle = L"CONSOLE DE DIAGNOSTICO E HARDWARE";
+                  m_d2dContext->DrawText(rightTitle.c_str(), (UINT32)rightTitle.size(), m_bodyFmt.Get(), D2D1::RectF(865, 220, 1850, 260), m_brushText.Get());
+
+                  float ly = 270.0f;
+                  for (const auto& line : linesCopy) {
+                      m_d2dContext->DrawText(line.c_str(), (UINT32)line.size(), m_bodyFmt.Get(), D2D1::RectF(865, ly, 1860, ly + 28), m_brushMuted.Get());
+                      ly += 27.0f;
+                  }
+
+                  m_d2dContext->EndDraw();
+                  m_swapChain->Present(1, 0);
+              }
+
               void Run() {
-                  CoreWindow window = CoreWindow::GetForCurrentThread();
-                  window.Activate();
-                  std::thread(RunProbe).detach();
-                  window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessUntilQuit);
+                  m_window.Activate();
+                  try {
+                      std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
+                      _wfopen_s(&g_log, path.c_str(), L"w");
+                  } catch (...) {}
+
+                  std::thread([]() {
+                      ProbeHardwareSummary();
+                      ScanLocalFolder();
+                  }).detach();
+
+                  while (true) {
+                      m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
+                      PollGamepad();
+                      Render();
+                      Sleep(16);
+                  }
               }
           };
 
@@ -345,7 +550,7 @@ jobs:
                 <AdditionalOptions>/utf-8 /bigobj %(AdditionalOptions)</AdditionalOptions>
               </ClCompile>
               <Link>
-                <AdditionalDependencies>d3d12.lib;dxgi.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+                <AdditionalDependencies>d3d11.lib;d2d1.lib;dwrite.lib;d3d12.lib;dxgi.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
                 <GenerateWindowsMetadata>false</GenerateWindowsMetadata>
               </Link>
             </ItemDefinitionGroup>
@@ -376,7 +581,7 @@ jobs:
             </Resources>
             <Applications>
               <Application Id="App" Executable="Probe.exe" EntryPoint="Probe.App">
-                <uap:VisualElements DisplayName="Longshot Xbox Probe" Description="Mede o que o dev mode do Xbox permite"
+                <uap:VisualElements DisplayName="Longshot Xbox Probe" Description="Launcher e diagnostico Zelda Ocarina of Time Remake"
                                     BackgroundColor="#1f6f3c"
                                     Square150x150Logo="Assets\Square150x150Logo.png"
                                     Square44x44Logo="Assets\Square44x44Logo.png">
@@ -389,7 +594,6 @@ jobs:
 
           (Get-Content layout\AppxManifest.xml -Raw).Replace('__VERSION__', $ver) | Set-Content -Path layout\AppxManifest.xml -Encoding utf8NoBOM
 
-          # PNG de 1x1 usado para todos os icones (so para o pacote ser valido).
           $png = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')
           foreach ($n in 'StoreLogo.png','Square44x44Logo.png','Square150x150Logo.png','SplashScreen.png') {
             [IO.File]::WriteAllBytes("layout\Assets\$n", $png)
@@ -404,7 +608,7 @@ jobs:
             $pw = $env:CERT_PASSWORD
             "STABLE_CERT=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           } else {
-            Write-Warning "Segredos CERT_PFX_BASE64/CERT_PASSWORD ausentes: usando certificado temporario. Cada build tera uma assinatura diferente e o Xbox pode exigir desinstalar o app antigo."
+            Write-Warning "Segredos CERT_PFX_BASE64/CERT_PASSWORD ausentes: usando certificado temporario."
             $c = New-SelfSignedCertificate -Type Custom -Subject "CN=LongshotXbox" -KeyUsage DigitalSignature -FriendlyName "LongshotXbox" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
             $pw = "temporario"
             Export-PfxCertificate -Cert $c -FilePath $pfx -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
@@ -412,8 +616,7 @@ jobs:
           }
           "PFX_PASSWORD=$pw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $pw)
-          Write-Host "Assunto do certificado: $($cert.Subject)"
-          if ($cert.Subject -ne "CN=LongshotXbox") { throw "O assunto do certificado precisa ser exatamente CN=LongshotXbox (e o Publisher do manifesto)." }
+          if ($cert.Subject -ne "CN=LongshotXbox") { throw "O assunto do certificado precisa ser exatamente CN=LongshotXbox." }
           [IO.File]::WriteAllBytes("$PWD\out\LongshotXbox.cer", $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 
       - name: Compilar
@@ -440,7 +643,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "signtool falhou" }
           $vc = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft SDKs\Windows Kits\10\ExtensionSDKs\Microsoft.VCLibs" -Recurse -Filter "Microsoft.VCLibs.x64.14.00.appx" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($vc) { New-Item -ItemType Directory -Force out\Dependencies | Out-Null; Copy-Item $vc.FullName out\Dependencies\ }
-          else { Write-Warning "VCLibs nao encontrado no SDK; instale-o no Xbox por outro meio se o app pedir." }
           "## Xbox probe $($env:VERSION)`nCertificado estavel: $($env:STABLE_CERT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - uses: actions/upload-artifact@v4
