@@ -344,6 +344,7 @@ jobs:
               </ClCompile>
               <Link>
                 <AdditionalDependencies>d3d12.lib;dxgi.lib;WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+                <GenerateWindowsMetadata>false</GenerateWindowsMetadata>
               </Link>
             </ItemDefinitionGroup>
             <ItemGroup>
