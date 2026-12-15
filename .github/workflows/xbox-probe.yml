@@ -66,8 +66,8 @@ jobs:
           #include <vector>
 
           using namespace winrt;
-          using namespace Windows::ApplicationModel::Core;
-          using namespace Windows::UI::Core;
+          using namespace winrt::Windows::ApplicationModel::Core;
+          using namespace winrt::Windows::UI::Core;
           using Microsoft::WRL::ComPtr;
 
           static FILE* g_log = nullptr;
@@ -86,13 +86,13 @@ jobs:
           static unsigned long long MB(unsigned long long b) { return b >> 20; }
 
           static unsigned long long AppUsage() {
-              try { return Windows::System::MemoryManager::AppMemoryUsage(); } catch (...) { return 0; }
+              try { return winrt::Windows::System::MemoryManager::AppMemoryUsage(); } catch (...) { return 0; }
           }
 
           static void ProbeSystem() {
               L("-- sistema --");
               try {
-                  auto v = Windows::ApplicationModel::Package::Current().Id().Version();
+                  auto v = winrt::Windows::ApplicationModel::Package::Current().Id().Version();
                   L("versao do pacote: %u.%u.%u.%u", (unsigned)v.Major, (unsigned)v.Minor, (unsigned)v.Build, (unsigned)v.Revision);
               } catch (...) { L("versao do pacote: indisponivel"); }
               SYSTEM_INFO si;
@@ -105,7 +105,7 @@ jobs:
                   L("RAM fisica: %llu MB total, %llu MB livre; virtual: %llu MB total, %llu MB livre",
                     MB(ms.ullTotalPhys), MB(ms.ullAvailPhys), MB(ms.ullTotalVirtual), MB(ms.ullAvailVirtual));
               try {
-                  using Windows::System::MemoryManager;
+                  using winrt::Windows::System::MemoryManager;
                   L("memoria do app: uso %llu MB, limite %llu MB",
                     MB(MemoryManager::AppMemoryUsage()), MB(MemoryManager::AppMemoryUsageLimit()));
               } catch (hresult_error const& e) { L("MemoryManager falhou: 0x%08X", (unsigned)e.code()); }
@@ -249,7 +249,7 @@ jobs:
           static void ProbeGamepad() {
               L("-- controle --");
               try {
-                  auto pads = Windows::Gaming::Input::Gamepad::Gamepads();
+                  auto pads = winrt::Windows::Gaming::Input::Gamepad::Gamepads();
                   L("gamepads conectados: %u", (unsigned)pads.Size());
               } catch (hresult_error const& e) { L("Gamepad falhou: 0x%08X", (unsigned)e.code()); }
           }
@@ -271,7 +271,7 @@ jobs:
           static void RunProbe() {
               init_apartment();
               try {
-                  std::wstring path = std::wstring(Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
+                  std::wstring path = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str()) + L"\\probe.txt";
                   _wfopen_s(&g_log, path.c_str(), L"w");
               } catch (...) {}
               L("=== Xbox probe ===");
