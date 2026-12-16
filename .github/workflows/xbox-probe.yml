@@ -39,25 +39,18 @@ jobs:
           New-Item -ItemType Directory -Force src, layout\Assets, out | Out-Null
 
           @'
+          #pragma once
           #ifndef NOMINMAX
           #define NOMINMAX
           #endif
           #include <windows.h>
-          #include <d3d11_3.h>
-          #include <d2d1_3.h>
-          #include <dwrite_3.h>
           #include <d3d12.h>
           #include <dxgi1_6.h>
           #include <wrl/client.h>
           #include <winrt/Windows.Foundation.h>
           #include <winrt/Windows.Foundation.Collections.h>
-          #include <winrt/Windows.ApplicationModel.h>
-          #include <winrt/Windows.ApplicationModel.Core.h>
-          #include <winrt/Windows.UI.Core.h>
           #include <winrt/Windows.Storage.h>
-          #include <winrt/Windows.Storage.Pickers.h>
           #include <winrt/Windows.System.h>
-          #include <winrt/Windows.Gaming.Input.h>
           #include <algorithm>
           #include <atomic>
           #include <cstdarg>
@@ -68,12 +61,6 @@ jobs:
           #include <thread>
           #include <vector>
 
-          using namespace winrt;
-          using namespace winrt::Windows::ApplicationModel::Core;
-          using namespace winrt::Windows::UI::Core;
-          using namespace winrt::Windows::Gaming::Input;
-          using Microsoft::WRL::ComPtr;
-
           struct FileEntry {
               std::wstring name;
               std::wstring fullPath;
@@ -82,33 +69,33 @@ jobs:
           };
 
           struct RemakeSettings {
-              int fpsIndex = 1;        // 0: 30 FPS, 1: 60 FPS, 2: 120 FPS (Modo Alto Quadro)
+              int fpsIndex = 1;        // 0: 30 FPS, 1: 60 FPS, 2: 120 FPS
               int resIndex = 1;        // 0: 1080p, 1: 1440p, 2: 4K
               int assetQuality = 1;    // 0: Economia RAM, 1: Perfil Series S, 2: Maximo
-              int shaderProfile = 1;   // 0: Leve, 1: D3D12 Series S (Mesh/SM6)
-              int presetIndex = 1;     // 0: Performance 1080p/120fps, 1: Series S 1440p/60fps, 2: Maximo 4K/60fps
+              int shaderProfile = 1;   // 0: Leve, 1: D3D12 Series S
+              int presetIndex = 1;     // 0: Performance 1080p/120fps, 1: Series S 1440p/60fps, 2: Alta Carga 4K/60fps
               bool freeCamera = true;
               bool modernAim = true;
               bool dpadShortcuts = true;
           };
 
-          static std::mutex g_uiMutex;
-          static std::vector<std::wstring> g_lines;
-          static std::vector<FileEntry> g_packages;
-          static std::vector<FileEntry> g_addons;
-          static RemakeSettings g_cfg;
+          inline std::mutex g_uiMutex;
+          inline std::vector<std::wstring> g_lines;
+          inline std::vector<FileEntry> g_packages;
+          inline std::vector<FileEntry> g_addons;
+          inline RemakeSettings g_cfg;
 
-          static int g_activeTab = 0;      // 0: Remake & Dados, 1: Opcoes Remake, 2: Hardware & RAM
-          static int g_selectedPkg = 0;
-          static int g_selectedOpt = 0;
-          static std::wstring g_loadedPkgName = L"Nenhum";
-          static unsigned long long g_loadedPkgMB = 0;
-          static std::wstring g_statusBanner = L"[LB/RB] Abas | [D-Pad] Navegar | [A] Alternar/Validar | [X] Buscar | [Y] Preset/Atualizar";
-          static std::atomic<bool> g_busy{ false };
-          static std::atomic<bool> g_reinitGraphics{ false };
-          static FILE* g_log = nullptr;
+          inline int g_activeTab = 0;
+          inline int g_selectedPkg = 0;
+          inline int g_selectedOpt = 0;
+          inline std::wstring g_loadedPkgName = L"Nenhum";
+          inline unsigned long long g_loadedPkgMB = 0;
+          inline std::wstring g_statusBanner = L"[LB/RB] Abas | [D-Pad] Navegar | [A] Alternar/Validar | [X] Buscar | [Y] Preset/Atualizar";
+          inline std::atomic<bool> g_busy{ false };
+          inline std::atomic<bool> g_reinitGraphics{ false };
+          inline FILE* g_log = nullptr;
 
-          static std::wstring ToWide(const char* utf8) {
+          inline std::wstring ToWide(const char* utf8) {
               if (!utf8 || !*utf8) return L"";
               int len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
               std::wstring w(len > 0 ? len - 1 : 0, L'\0');
@@ -116,7 +103,7 @@ jobs:
               return w;
           }
 
-          static void L(const char* fmt, ...) {
+          inline void L(const char* fmt, ...) {
               char buf[1024];
               va_list ap;
               va_start(ap, fmt);
@@ -133,30 +120,29 @@ jobs:
               }
           }
 
-          static void SetBanner(const std::wstring& msg) {
+          inline void SetBanner(const std::wstring& msg) {
               std::lock_guard<std::mutex> lk(g_uiMutex);
               g_statusBanner = msg;
           }
 
-          static unsigned long long MB(unsigned long long b) { return b >> 20; }
+          inline unsigned long long MB(unsigned long long b) { return b >> 20; }
 
-          static unsigned long long GetSafeMemoryBudgetMB() {
+          inline unsigned long long GetSafeMemoryBudgetMB() {
               unsigned long long limitMB = 5120;
               try {
                   limitMB = MB(winrt::Windows::System::MemoryManager::AppMemoryUsageLimit());
                   if (limitMB == 0) limitMB = 5120;
               } catch (...) {}
-              // Mantem margem de 768 MB para o compositor UWP e sistema do Xbox Dev Mode
               return limitMB > 768 ? (limitMB - 768) : limitMB;
           }
 
-          static void GetTargetResolution(UINT& outW, UINT& outH) {
+          inline void GetTargetResolution(UINT& outW, UINT& outH) {
               if (g_cfg.resIndex == 0) { outW = 1920; outH = 1080; }
               else if (g_cfg.resIndex == 1) { outW = 2560; outH = 1440; }
               else { outW = 3840; outH = 2160; }
           }
 
-          static std::wstring GetLocalPath() {
+          inline std::wstring GetLocalPath() {
               try {
                   return winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
               } catch (...) {
@@ -164,7 +150,7 @@ jobs:
               }
           }
 
-          static void SaveSettings() {
+          inline void SaveSettings() {
               std::wstring path = GetLocalPath();
               if (path.empty()) return;
               path += L"\\remake_settings.ini";
@@ -183,24 +169,21 @@ jobs:
               }
           }
 
-          static void ApplyPreset(int preset) {
+          inline void ApplyPreset(int preset) {
               g_cfg.presetIndex = ((preset % 3) + 3) % 3;
               if (g_cfg.presetIndex == 0) {
-                  // Maximo FPS / Menor latencia no Series S
                   g_cfg.resIndex = 0;      // 1080p
                   g_cfg.fpsIndex = 2;      // 120 FPS
                   g_cfg.assetQuality = 1;  // Perfil Series S
                   g_cfg.shaderProfile = 1; // D3D12 Series S
                   SetBanner(L"Preset aplicado: PERFORMANCE SERIES S (1080p / 120 FPS / D3D12).");
               } else if (g_cfg.presetIndex == 1) {
-                  // Equilibrio ideal para Series S Dev Mode (cota 5120 MB)
                   g_cfg.resIndex = 1;      // 1440p
                   g_cfg.fpsIndex = 1;      // 60 FPS
                   g_cfg.assetQuality = 1;  // Perfil Series S
                   g_cfg.shaderProfile = 1; // D3D12 Series S
                   SetBanner(L"Preset aplicado: EQUILIBRIO SERIES S (1440p / 60 FPS / D3D12).");
               } else {
-                  // Carga alta de resolucao e recursos dentro do orçamento seguro
                   g_cfg.resIndex = 2;      // 4K
                   g_cfg.fpsIndex = 1;      // 60 FPS
                   g_cfg.assetQuality = 2;  // Maximo seguro
@@ -211,7 +194,7 @@ jobs:
               g_reinitGraphics = true;
           }
 
-          static void LoadSettings() {
+          inline void LoadSettings() {
               std::wstring path = GetLocalPath();
               if (path.empty()) return;
               path += L"\\remake_settings.ini";
@@ -235,7 +218,7 @@ jobs:
               }
           }
 
-          static std::wstring GetLowerExt(const std::wstring& filename) {
+          inline std::wstring GetLowerExt(const std::wstring& filename) {
               auto pos = filename.find_last_of(L'.');
               if (pos == std::wstring::npos) return L"";
               std::wstring ext = filename.substr(pos);
@@ -243,7 +226,7 @@ jobs:
               return ext;
           }
 
-          static void ScanLocalFiles() {
+          inline void ScanLocalFiles() {
               std::vector<FileEntry> foundPkgs;
               std::vector<FileEntry> foundAddons;
               std::wstring folder = GetLocalPath();
@@ -279,7 +262,7 @@ jobs:
               if (g_selectedPkg >= (int)g_packages.size()) g_selectedPkg = 0;
           }
 
-          static void InspectAndTestPackage(const std::wstring& path, const std::wstring& displayName) {
+          inline void InspectAndTestPackage(const std::wstring& path, const std::wstring& displayName) {
               if (g_busy) return;
               g_busy = true;
               SetBanner(L"Lendo pacote em blocos de 8 MB: " + displayName + L"...");
@@ -321,7 +304,7 @@ jobs:
               if (testAllocBytes > 0) {
                   unsigned char* buf = (unsigned char*)VirtualAlloc(nullptr, testAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                   if (buf) {
-                      const size_t ioChunk = 8u << 20; // leitura em blocos de 8 MB para reduzir chamadas ao disco/USB
+                      const size_t ioChunk = 8u << 20;
                       size_t totalRead = 0;
                       while (totalRead < testAllocBytes) {
                           size_t toRead = (std::min)(ioChunk, testAllocBytes - totalRead);
@@ -334,7 +317,7 @@ jobs:
                       VirtualFree(buf, 0, MEM_RELEASE);
                       L("Buffer liberado com seguranca.");
                   } else {
-                      L("AVISO: VirtualAlloc falhou para %zu MB (erro %lu). Ajuste qualidade/resolucao.", testAllocBytes >> 20, GetLastError());
+                      L("AVISO: VirtualAlloc falhou para %zu MB (erro %lu).", testAllocBytes >> 20, GetLastError());
                   }
               }
 
@@ -350,29 +333,28 @@ jobs:
               g_busy = false;
           }
 
-          static void RunMemoryAndGpuProbe() {
+          inline void RunMemoryAndGpuProbe() {
               if (g_busy) return;
               g_busy = true;
               unsigned long long safeBudgetMB = GetSafeMemoryBudgetMB();
               SetBanner(L"Testando blocos de 512 MB ate o limite seguro (" + std::to_wstring(safeBudgetMB) + L" MB)...");
               L("=== Teste Intensivo Series S (Blocos de 512 MB + D3D12) ===");
 
-              // Testa D3D12 Device3 (OpenExistingHeapFromAddress) e Mesh Shaders
-              ComPtr<IDXGIFactory4> fac;
+              Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
               if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
-                  ComPtr<IDXGIAdapter1> ad;
+                  Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
                   if (SUCCEEDED(fac->EnumAdapters1(0, &ad))) {
-                      ComPtr<ID3D12Device> dev;
+                      Microsoft::WRL::ComPtr<ID3D12Device> dev;
                       if (SUCCEEDED(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
                           D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
                           if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7)))) {
                               L("Mesh Shader Tier: %d | Sampler Feedback Tier: %d", (int)o7.MeshShaderTier, (int)o7.SamplerFeedbackTier);
                           }
-                          ComPtr<ID3D12Device3> dev3;
+                          Microsoft::WRL::ComPtr<ID3D12Device3> dev3;
                           if (SUCCEEDED(dev.As(&dev3))) {
                               void* hostMem = VirtualAlloc(nullptr, 64ull << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                               if (hostMem) {
-                                  ComPtr<ID3D12Heap> heap;
+                                  Microsoft::WRL::ComPtr<ID3D12Heap> heap;
                                   HRESULT hr = dev3->OpenExistingHeapFromAddress(hostMem, IID_PPV_ARGS(&heap));
                                   L("OpenExistingHeapFromAddress (64 MB): %s (0x%08X)", SUCCEEDED(hr) ? "SUPORTADO" : "BLOQUEADO", (unsigned)hr);
                                   heap.Reset();
@@ -394,7 +376,6 @@ jobs:
                       L("Alocacao bloqueada em %zu MB extras (erro %lu)", blocks.size() * 512, GetLastError());
                       break;
                   }
-                  // Toca 1 pagina por MB para garantir compromisso fisico real
                   unsigned char* raw = (unsigned char*)p;
                   for (size_t off = 0; off < step; off += (1u << 20)) raw[off] = 0x3C;
                   blocks.push_back(p);
@@ -409,7 +390,7 @@ jobs:
               g_busy = false;
           }
 
-          static void ProbeHardwareSummary() {
+          inline void ProbeHardwareSummary() {
               L("=== Xbox Series S Dev Mode - Perfil Maximo ===");
               SYSTEM_INFO si{};
               GetNativeSystemInfo(&si);
@@ -422,15 +403,15 @@ jobs:
                   L("RAM do App: %llu MB usados / %llu MB limite (Seguro: %llu MB)", usedMB, limitMB, GetSafeMemoryBudgetMB());
               } catch (...) {}
 
-              ComPtr<IDXGIFactory4> fac;
+              Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
               if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
-                  ComPtr<IDXGIAdapter1> ad;
+                  Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
                   if (SUCCEEDED(fac->EnumAdapters1(0, &ad))) {
                       DXGI_ADAPTER_DESC1 d{};
                       ad->GetDesc1(&d);
                       L("GPU: %ls", d.Description);
 
-                      ComPtr<ID3D12Device> dev;
+                      Microsoft::WRL::ComPtr<ID3D12Device> dev;
                       if (SUCCEEDED(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
                           D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
                           if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7)))) {
@@ -441,6 +422,24 @@ jobs:
               }
               L("Pasta LocalState: %ls", GetLocalPath().c_str());
           }
+          '@ | Set-Content -Path src\RemakeEngine.hpp -Encoding utf8NoBOM
+
+          @'
+          #include "RemakeEngine.hpp"
+          #include <d3d11_3.h>
+          #include <d2d1_3.h>
+          #include <dwrite_3.h>
+          #include <winrt/Windows.ApplicationModel.h>
+          #include <winrt/Windows.ApplicationModel.Core.h>
+          #include <winrt/Windows.UI.Core.h>
+          #include <winrt/Windows.Storage.Pickers.h>
+          #include <winrt/Windows.Gaming.Input.h>
+
+          using namespace winrt;
+          using namespace winrt::Windows::ApplicationModel::Core;
+          using namespace winrt::Windows::UI::Core;
+          using namespace winrt::Windows::Gaming::Input;
+          using Microsoft::WRL::ComPtr;
 
           struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
               CoreWindow m_window{ nullptr };
@@ -823,7 +822,7 @@ jobs:
 
                       struct OptRow { std::wstring name; std::wstring val; std::wstring desc; };
                       OptRow rows[8] = {
-                          { L"Preset Rapido Series S", preLabels[g_cfg.presetIndex], L"Aplica combinacao pronta de resolucao, FPS e orçamento de memoria." },
+                          { L"Preset Rapido Series S", preLabels[g_cfg.presetIndex], L"Aplica combinacao pronta de resolucao, FPS e orcamento de memoria." },
                           { L"Taxa de Quadros (FPS)", fpsLabels[g_cfg.fpsIndex], L"Alvo de taxa de atualizacao para o remake no Series S." },
                           { L"Resolucao de Renderizacao", resLabels[g_cfg.resIndex], L"Ajusta o buffer de apresentacao (FlipDiscard triplo)." },
                           { L"Orcamento de Assets / RAM", qualLabels[g_cfg.assetQuality], L"Define o limite de teste de memoria para evitar encerramento pelo UWP." },
@@ -937,6 +936,7 @@ jobs:
             </ItemDefinitionGroup>
             <ItemGroup>
               <ClCompile Include="src\App.cpp" />
+              <ClInclude Include="src\RemakeEngine.hpp" />
             </ItemGroup>
             <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
           </Project>
