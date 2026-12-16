@@ -1136,16 +1136,23 @@ jobs:
                  Where-Object Name -match '^10\.0\.\d+\.0$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
           Write-Host "Windows SDK: $sdk"
 
-          $extraProps = @("/m", "/p:Configuration=Release", "/p:Platform=x64", "/p:OutDir=$PWD\bin\", "-nologo", "-clp:ErrorsOnly")
+          $extraProps = @("/m", "/p:Configuration=Release", "/p:Platform=x64", "/p:OutDir=$PWD\bin\", "-nologo")
           if ($sdk) { $extraProps += "/p:WindowsTargetPlatformVersion=$sdk" }
 
           msbuild Probe.vcxproj @extraProps
           if ($LASTEXITCODE -ne 0) {
             Write-Host "Tentando com WindowsTargetPlatformVersion=10.0.22621.0..."
-            msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=10.0.22621.0 "/p:OutDir=$PWD\bin\" -nologo -clp:ErrorsOnly
+            msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=10.0.22621.0 "/p:OutDir=$PWD\bin\" -nologo
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Tentando sem forcar WindowsTargetPlatformVersion..."
+            msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 "/p:OutDir=$PWD\bin\" -nologo
           }
           if ($LASTEXITCODE -ne 0) { throw "msbuild falhou ($LASTEXITCODE)" }
-          Copy-Item bin\Probe\Probe.exe layout\Probe.exe
+
+          $exePath = Get-ChildItem "$PWD\bin" -Recurse -Filter "Probe.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exePath) { throw "Probe.exe nao encontrado em $PWD\bin" }
+          Copy-Item $exePath layout\Probe.exe -Force
 
           $sw.Stop()
           $elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
