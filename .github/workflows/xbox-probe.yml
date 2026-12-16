@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -176,7 +177,7 @@ jobs:
                   return false;
               }
               outFreeMB = MB(freeBytes);
-              const unsigned long long safetyPad = 16ull << 20; // 16 MB de folga minima no volume
+              const unsigned long long safetyPad = 16ull << 20;
               unsigned long long needed = requiredBytes + safetyPad;
               return freeBytes >= needed;
           }
@@ -1102,6 +1103,35 @@ jobs:
       - name: Compilar
         shell: pwsh
         run: |
+          $avgSec = 35.0
+          $avgSource = "estimativa inicial"
+          try {
+            if ($env:GITHUB_TOKEN -and $env:GITHUB_REPOSITORY -and $env:GITHUB_WORKFLOW) {
+              $headers = @{ Authorization = "Bearer $($env:GITHUB_TOKEN)"; Accept = "application/vnd.github+json" }
+              $uri = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/workflows/$($env:GITHUB_WORKFLOW)/runs?status=completed&per_page=8"
+              $resp = Invoke-RestMethod -Uri $uri -Headers $headers -ErrorAction Stop
+              $durations = @()
+              foreach ($r in $resp.workflow_runs) {
+                if ($r.conclusion -eq "success" -and $r.created_at -and $r.updated_at) {
+                  $sec = ([datetime]$r.updated_at - [datetime]$r.created_at).TotalSeconds
+                  if ($sec -gt 3 -and $sec -lt 1800) { $durations += $sec }
+                }
+              }
+              if ($durations.Count -gt 0) {
+                $avgSec = [math]::Round((($durations | Measure-Object -Average).Average), 1)
+                $avgSource = "media de $($durations.Count) execucoes anteriores"
+              }
+            }
+          } catch {
+            Write-Host "Historico de execucoes indisponivel; usando estimativa inicial ($avgSec s)."
+          }
+
+          Write-Host "Tempo medio de compilacao do port: ~$avgSec s ($avgSource)"
+          "AVG_BUILD_SEC=$avgSec" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "AVG_BUILD_SRC=$avgSource" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue |
                  Where-Object Name -match '^10\.0\.\d+\.0$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
           Write-Host "Windows SDK: $sdk"
@@ -1117,6 +1147,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "msbuild falhou ($LASTEXITCODE)" }
           Copy-Item bin\Probe\Probe.exe layout\Probe.exe
 
+          $sw.Stop()
+          $elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+          Write-Host "Compilacao concluida em $elapsedSec s (tempo medio de referencia: $avgSec s)."
+          "LAST_BUILD_SEC=$elapsedSec" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Empacotar e assinar
         shell: pwsh
         run: |
@@ -1131,7 +1166,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "signtool falhou" }
           $vc = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft SDKs\Windows Kits\10\ExtensionSDKs\Microsoft.VCLibs" -Recurse -Filter "Microsoft.VCLibs.x64.14.00.appx" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($vc) { New-Item -ItemType Directory -Force out\Dependencies | Out-Null; Copy-Item $vc.FullName out\Dependencies\ }
-          "## Xbox probe $($env:VERSION)`nCertificado estavel: $($env:STABLE_CERT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "## Xbox probe $($env:VERSION)`nCertificado estavel: $($env:STABLE_CERT)`nTempo medio de compilacao: ~$($env:AVG_BUILD_SEC)s ($($env:AVG_BUILD_SRC)) | Tempo deste build: $($env:LAST_BUILD_SEC)s" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - uses: actions/upload-artifact@v4
         with:
