@@ -176,7 +176,7 @@ jobs:
                   return false;
               }
               outFreeMB = MB(freeBytes);
-              const unsigned long long safetyPad = 64ull << 20; // 64 MB de folga minima no volume
+              const unsigned long long safetyPad = 16ull << 20; // 16 MB de folga minima no volume
               unsigned long long needed = requiredBytes + safetyPad;
               return freeBytes >= needed;
           }
@@ -299,10 +299,9 @@ jobs:
               g_busy = true;
 
               unsigned long long freeMB = 0, reqMB = 0;
-              const unsigned long long minStartReserve = 64ull << 20;
+              const unsigned long long minStartReserve = 16ull << 20;
               if (!HasEnoughStorage(path, minStartReserve, freeMB, reqMB)) {
-                  L("PARADO ANTES DE INICIAR: sem espaco livre suficiente em %ls (livre: %llu MB, minimo exigido: %llu MB).",
-                    path.c_str(), freeMB, (minStartReserve >> 20) + 64);
+                  L("PARADO ANTES DE INICIAR: sem espaco livre suficiente em %ls (livre: %llu MB).", path.c_str(), freeMB);
                   SetBanner(L"SEM ESPACO NO ARMAZENAMENTO (" + std::to_wstring(freeMB) + L" MB livres). Operacao cancelada!");
                   g_busy = false;
                   return;
@@ -399,7 +398,7 @@ jobs:
               g_busy = true;
 
               unsigned long long freeMB = 0, reqMB = 0;
-              if (!HasEnoughStorage(GetLocalPath(), 64ull << 20, freeMB, reqMB)) {
+              if (!HasEnoughStorage(GetLocalPath(), 16ull << 20, freeMB, reqMB)) {
                   L("PARADO ANTES DE INICIAR: sem espaco livre suficiente no armazenamento (livre: %llu MB).", freeMB);
                   SetBanner(L"SEM ESPACO NO ARMAZENAMENTO (" + std::to_wstring(freeMB) + L" MB livres). Sonda cancelada!");
                   g_busy = false;
@@ -1103,10 +1102,18 @@ jobs:
       - name: Compilar
         shell: pwsh
         run: |
-          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue |
                  Where-Object Name -match '^10\.0\.\d+\.0$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1 -ExpandProperty Name
           Write-Host "Windows SDK: $sdk"
-          msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$sdk "/p:OutDir=$PWD\bin\"
+
+          $extraProps = @("/m", "/p:Configuration=Release", "/p:Platform=x64", "/p:OutDir=$PWD\bin\", "-nologo", "-clp:ErrorsOnly")
+          if ($sdk) { $extraProps += "/p:WindowsTargetPlatformVersion=$sdk" }
+
+          msbuild Probe.vcxproj @extraProps
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Tentando com WindowsTargetPlatformVersion=10.0.22621.0..."
+            msbuild Probe.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=10.0.22621.0 "/p:OutDir=$PWD\bin\" -nologo -clp:ErrorsOnly
+          }
           if ($LASTEXITCODE -ne 0) { throw "msbuild falhou ($LASTEXITCODE)" }
           Copy-Item bin\Probe\Probe.exe layout\Probe.exe
 
