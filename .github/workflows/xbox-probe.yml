@@ -86,7 +86,7 @@ jobs:
           inline int g_selectedOpt = 0;
           inline std::wstring g_loadedPkgName = L"Nenhum";
           inline unsigned long long g_loadedPkgMB = 0;
-          inline std::wstring g_statusBanner = L"[LB/RB] Abas | [D-Pad] Navegar | [A] Alternar/Validar | [X] Buscar | [Y] Preset/Atualizar";
+          inline std::wstring g_statusBanner = L"[LB/RB] Abas | [D-Pad] Mover | [A] Validar/Alternar | [X] Buscar | [Y] Atualizar";
           inline std::atomic<bool> g_busy{ false };
           inline std::atomic<bool> g_reinitGraphics{ false };
           inline FILE* g_log = nullptr;
@@ -111,8 +111,8 @@ jobs:
 
               std::lock_guard<std::mutex> lk(g_uiMutex);
               g_lines.push_back(ToWide(buf));
-              if (g_lines.size() > 26) {
-                  g_lines.erase(g_lines.begin(), g_lines.begin() + (g_lines.size() - 26));
+              if (g_lines.size() > 24) {
+                  g_lines.erase(g_lines.begin(), g_lines.begin() + (g_lines.size() - 24));
               }
           }
 
@@ -123,13 +123,18 @@ jobs:
 
           inline unsigned long long MB(unsigned long long b) { return b >> 20; }
 
-          inline unsigned long long GetSafeMemoryBudgetMB() {
-              unsigned long long limitMB = 5120;
+          inline unsigned long long GetReportedLimitMB() {
               try {
-                  limitMB = MB(winrt::Windows::System::MemoryManager::AppMemoryUsageLimit());
-                  if (limitMB == 0) limitMB = 5120;
+                  unsigned long long lim = MB(winrt::Windows::System::MemoryManager::AppMemoryUsageLimit());
+                  if (lim > 0) return lim;
               } catch (...) {}
-              return limitMB > 768 ? (limitMB - 768) : limitMB;
+              return 1024;
+          }
+
+          inline unsigned long long GetSafeMemoryBudgetMB() {
+              unsigned long long limitMB = GetReportedLimitMB();
+              unsigned long long margin = limitMB >= 2048 ? 768 : (limitMB / 4);
+              return limitMB > margin ? (limitMB - margin) : (limitMB / 2);
           }
 
           inline void GetTargetResolution(UINT& outW, UINT& outH) {
@@ -152,7 +157,7 @@ jobs:
               path += L"\\remake_settings.ini";
               FILE* f = nullptr;
               if (_wfopen_s(&f, path.c_str(), L"w") == 0 && f) {
-                  fprintf(f, "[OoT_Switch2Remake_SeriesS_Max]\n");
+                  fprintf(f, "[OoT_Switch2Remake_SeriesS]\n");
                   fprintf(f, "preset=%d\n", g_cfg.presetIndex);
                   fprintf(f, "fps_mode=%d\n", g_cfg.fpsIndex);
                   fprintf(f, "resolution_mode=%d\n", g_cfg.resIndex);
@@ -168,26 +173,25 @@ jobs:
           inline void ApplyPreset(int preset) {
               g_cfg.presetIndex = ((preset % 3) + 3) % 3;
               if (g_cfg.presetIndex == 0) {
-                  g_cfg.resIndex = 0;      // 1080p
-                  g_cfg.fpsIndex = 2;      // 120 FPS
-                  g_cfg.assetQuality = 1;  // Perfil Series S
-                  g_cfg.shaderProfile = 1; // D3D12 Series S
-                  SetBanner(L"Preset aplicado: PERFORMANCE SERIES S (1080p / 120 FPS / D3D12).");
+                  g_cfg.resIndex = 0;
+                  g_cfg.fpsIndex = 2;
+                  g_cfg.assetQuality = 0;
+                  g_cfg.shaderProfile = 1;
+                  SetBanner(L"Preset: PERFORMANCE (1080p / 120 FPS)");
               } else if (g_cfg.presetIndex == 1) {
-                  g_cfg.resIndex = 1;      // 1440p
-                  g_cfg.fpsIndex = 1;      // 60 FPS
-                  g_cfg.assetQuality = 1;  // Perfil Series S
-                  g_cfg.shaderProfile = 1; // D3D12 Series S
-                  SetBanner(L"Preset aplicado: EQUILIBRIO SERIES S (1440p / 60 FPS / D3D12).");
+                  g_cfg.resIndex = 1;
+                  g_cfg.fpsIndex = 1;
+                  g_cfg.assetQuality = 1;
+                  g_cfg.shaderProfile = 1;
+                  SetBanner(L"Preset: EQUILIBRIO SERIES S (1440p / 60 FPS)");
               } else {
-                  g_cfg.resIndex = 2;      // 4K
-                  g_cfg.fpsIndex = 1;      // 60 FPS
-                  g_cfg.assetQuality = 2;  // Maximo seguro
-                  g_cfg.shaderProfile = 1; // D3D12 Series S
-                  SetBanner(L"Preset aplicado: ALTA CARGA SERIES S (4K / 60 FPS / Limite RAM monitorado).");
+                  g_cfg.resIndex = 2;
+                  g_cfg.fpsIndex = 1;
+                  g_cfg.assetQuality = 2;
+                  g_cfg.shaderProfile = 1;
+                  SetBanner(L"Preset: ALTA CARGA (4K / 60 FPS)");
               }
               SaveSettings();
-              g_reinitGraphics = true;
           }
 
           inline void LoadSettings() {
@@ -261,13 +265,13 @@ jobs:
           inline void InspectAndTestPackage(const std::wstring& path, const std::wstring& displayName) {
               if (g_busy) return;
               g_busy = true;
-              SetBanner(L"Lendo pacote em blocos de 8 MB: " + displayName + L"...");
-              L("=== Validando Pacote Remake: %ls ===", displayName.c_str());
+              SetBanner(L"Validando: " + displayName);
+              L("=== Validando Pacote: %ls ===", displayName.c_str());
 
               FILE* f = nullptr;
               if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
                   L("ERRO: nao foi possivel abrir o arquivo.");
-                  SetBanner(L"Erro ao abrir arquivo. Use [X] ou envie para LocalState.");
+                  SetBanner(L"Erro ao abrir arquivo.");
                   g_busy = false;
                   return;
               }
@@ -290,12 +294,11 @@ jobs:
 
               unsigned long long sizeMB = (unsigned long long)(size >> 20);
               unsigned long long safeBudgetMB = GetSafeMemoryBudgetMB();
-              unsigned long long qualityFactorMB = (g_cfg.assetQuality == 0) ? 2048 : (g_cfg.assetQuality == 1 ? 3072 : safeBudgetMB);
-              unsigned long long maxAllocMB = std::min<unsigned long long>(qualityFactorMB, safeBudgetMB);
-              size_t testAllocBytes = (size_t)std::min<unsigned long long>((unsigned long long)size, maxAllocMB << 20);
+              unsigned long long capMB = std::min<unsigned long long>(safeBudgetMB, (g_cfg.assetQuality == 0) ? 128 : (g_cfg.assetQuality == 1 ? 192 : safeBudgetMB));
+              size_t testAllocBytes = (size_t)std::min<unsigned long long>((unsigned long long)size, capMB << 20);
 
-              L("Tamanho: %llu MB | Magic: %02X %02X %02X %02X (hdr %zuB)", sizeMB, header[0], header[1], header[2], header[3], hdrRead);
-              L("Orcamento seguro Series S: %llu MB (alvo de teste: %zu MB)", safeBudgetMB, testAllocBytes >> 20);
+              L("Tamanho: %llu MB | Cabecalho: %02X %02X %02X %02X (%zuB)", sizeMB, header[0], header[1], header[2], header[3], hdrRead);
+              L("Orcamento seguro: %llu MB | Alvo teste: %zu MB", safeBudgetMB, testAllocBytes >> 20);
 
               if (testAllocBytes > 0) {
                   unsigned char* buf = (unsigned char*)VirtualAlloc(nullptr, testAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -308,10 +311,10 @@ jobs:
                           totalRead += got;
                           if (got < toRead) break;
                       }
-                      L("Leitura sequencial em blocos de 8 MB: %zu MB lidos em RAM", totalRead >> 20);
-                      Sleep(1000);
+                      L("Leitura em blocos de 8 MB: %zu MB lidos", totalRead >> 20);
+                      Sleep(600);
                       VirtualFree(buf, 0, MEM_RELEASE);
-                      L("Buffer liberado com seguranca.");
+                      L("Buffer liberado.");
                   } else {
                       L("AVISO: VirtualAlloc falhou para %zu MB (erro %lu).", testAllocBytes >> 20, GetLastError());
                   }
@@ -325,7 +328,7 @@ jobs:
                   g_loadedPkgMB = sizeMB;
               }
 
-              SetBanner(L"Pacote validado: " + displayName + L" (" + std::to_wstring(sizeMB) + L" MB).");
+              SetBanner(L"Pacote validado: " + displayName + L" (" + std::to_wstring(sizeMB) + L" MB)");
               g_busy = false;
           }
           '@ | Set-Content -Path src\RemakeCore.hpp -Encoding utf8NoBOM
@@ -342,8 +345,8 @@ jobs:
               if (g_busy) return;
               g_busy = true;
               unsigned long long safeBudgetMB = GetSafeMemoryBudgetMB();
-              SetBanner(L"Testando blocos de 512 MB ate o limite seguro (" + std::to_wstring(safeBudgetMB) + L" MB)...");
-              L("=== Teste Intensivo Series S (Blocos de 512 MB + D3D12) ===");
+              SetBanner(L"Rodando sonda de memoria e D3D12...");
+              L("=== Teste Intensivo Series S (D3D12 + RAM) ===");
 
               Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
               if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
@@ -353,15 +356,15 @@ jobs:
                       if (SUCCEEDED(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
                           D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
                           if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7)))) {
-                              L("Mesh Shader Tier: %d | Sampler Feedback Tier: %d", (int)o7.MeshShaderTier, (int)o7.SamplerFeedbackTier);
+                              L("Mesh Shader Tier: %d | Sampler Feedback: %d", (int)o7.MeshShaderTier, (int)o7.SamplerFeedbackTier);
                           }
                           Microsoft::WRL::ComPtr<ID3D12Device3> dev3;
                           if (SUCCEEDED(dev.As(&dev3))) {
-                              void* hostMem = VirtualAlloc(nullptr, 64ull << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                              void* hostMem = VirtualAlloc(nullptr, 16ull << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                               if (hostMem) {
                                   Microsoft::WRL::ComPtr<ID3D12Heap> heap;
                                   HRESULT hr = dev3->OpenExistingHeapFromAddress(hostMem, IID_PPV_ARGS(&heap));
-                                  L("OpenExistingHeapFromAddress (64 MB): %s (0x%08X)", SUCCEEDED(hr) ? "SUPORTADO" : "BLOQUEADO", (unsigned)hr);
+                                  L("OpenExistingHeapFromAddress (16 MB): %s (0x%08X)", SUCCEEDED(hr) ? "OK" : "BLOQUEADO", (unsigned)hr);
                                   heap.Reset();
                                   VirtualFree(hostMem, 0, MEM_RELEASE);
                               }
@@ -370,33 +373,33 @@ jobs:
                   }
               }
 
-              const unsigned long long step = 512ull << 20;
+              const unsigned long long step = 64ull << 20;
               std::vector<void*> blocks;
               unsigned long long currentUsed = 0;
               try { currentUsed = MB(winrt::Windows::System::MemoryManager::AppMemoryUsage()); } catch (...) {}
 
-              while ((currentUsed + 512) <= safeBudgetMB && blocks.size() < 8) {
+              while ((currentUsed + 64) <= safeBudgetMB && blocks.size() < 6) {
                   void* p = VirtualAlloc(nullptr, step, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                   if (!p) {
-                      L("Alocacao bloqueada em %zu MB extras (erro %lu)", blocks.size() * 512, GetLastError());
+                      L("Alocacao parada em %zu MB extras (erro %lu)", blocks.size() * 64, GetLastError());
                       break;
                   }
                   unsigned char* raw = (unsigned char*)p;
                   for (size_t off = 0; off < step; off += (1u << 20)) raw[off] = 0x3C;
                   blocks.push_back(p);
-                  try { currentUsed = MB(winrt::Windows::System::MemoryManager::AppMemoryUsage()); } catch (...) { currentUsed += 512; }
-                  L("Bloco 512 MB #%zu OK | Uso total do app: %llu MB", blocks.size(), currentUsed);
-                  Sleep(90);
+                  try { currentUsed = MB(winrt::Windows::System::MemoryManager::AppMemoryUsage()); } catch (...) { currentUsed += 64; }
+                  L("Bloco 64 MB #%zu OK | Uso total: %llu MB", blocks.size(), currentUsed);
+                  Sleep(80);
               }
 
               for (void* p : blocks) VirtualFree(p, 0, MEM_RELEASE);
-              L("Sonda finalizada. %zu MB extras validados com margem segura.", blocks.size() * 512);
-              SetBanner(L"Sonda concluida: " + std::to_wstring(blocks.size() * 512) + L" MB extras validados no Series S.");
+              L("Sonda concluida. %zu MB extras testados.", blocks.size() * 64);
+              SetBanner(L"Sonda concluida: " + std::to_wstring(blocks.size() * 64) + L" MB extras testados.");
               g_busy = false;
           }
 
           inline void ProbeHardwareSummary() {
-              L("=== Xbox Series S Dev Mode - Perfil Maximo ===");
+              L("=== Xbox Series S Dev Mode ===");
               SYSTEM_INFO si{};
               GetNativeSystemInfo(&si);
               L("CPU: %lu nucleos logicos | Pagina: %lu bytes", si.dwNumberOfProcessors, si.dwPageSize);
@@ -404,8 +407,8 @@ jobs:
               try {
                   using winrt::Windows::System::MemoryManager;
                   unsigned long long usedMB = MB(MemoryManager::AppMemoryUsage());
-                  unsigned long long limitMB = MB(MemoryManager::AppMemoryUsageLimit());
-                  L("RAM do App: %llu MB usados / %llu MB limite (Seguro: %llu MB)", usedMB, limitMB, GetSafeMemoryBudgetMB());
+                  unsigned long long limitMB = GetReportedLimitMB();
+                  L("RAM: %llu / %llu MB (Seguro: %llu MB)", usedMB, limitMB, GetSafeMemoryBudgetMB());
               } catch (...) {}
 
               Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
@@ -425,7 +428,7 @@ jobs:
                       }
                   }
               }
-              L("Pasta LocalState: %ls", GetLocalPath().c_str());
+              L("LocalState: %ls", GetLocalPath().c_str());
           }
           '@ | Set-Content -Path src\SeriesSProbe.hpp -Encoding utf8NoBOM
 
@@ -474,8 +477,9 @@ jobs:
 
               GamepadButtons m_prevButtons = GamepadButtons::None;
               ULONGLONG m_lastNavTick = 0;
-              UINT m_renderW = 2560;
-              UINT m_renderH = 1440;
+              UINT m_renderW = 1920;
+              UINT m_renderH = 1080;
+              bool m_graphicsReady = false;
 
               IFrameworkView CreateView() { return *this; }
               void Initialize(CoreApplicationView const&) {}
@@ -484,34 +488,26 @@ jobs:
 
               void SetWindow(CoreWindow const& window) {
                   m_window = window;
-                  InitGraphics();
+                  InitGraphicsOnce();
               }
 
-              void ReleaseGraphics() {
-                  if (m_d2dContext) m_d2dContext->SetTarget(nullptr);
-                  m_d2dTarget.Reset();
-                  m_d2dContext.Reset();
-                  m_d2dDevice.Reset();
-                  m_d2dFactory.Reset();
-                  m_swapChain.Reset();
-                  m_d3dContext.Reset();
-                  m_d3dDevice.Reset();
-              }
-
-              void InitGraphics() {
-                  ReleaseGraphics();
-                  GetTargetResolution(m_renderW, m_renderH);
+              void InitGraphicsOnce() {
+                  if (m_graphicsReady || !m_window) return;
+                  m_renderW = 1920;
+                  m_renderH = 1080;
 
                   UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
                   D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-                  D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, fls, 2, D3D11_SDK_VERSION, &m_d3dDevice, nullptr, &m_d3dContext);
+                  if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, fls, 2, D3D11_SDK_VERSION, &m_d3dDevice, nullptr, &m_d3dContext))) {
+                      return;
+                  }
 
                   ComPtr<IDXGIDevice> dxgiDevice;
-                  if (m_d3dDevice) m_d3dDevice.As(&dxgiDevice);
+                  if (FAILED(m_d3dDevice.As(&dxgiDevice))) return;
                   ComPtr<IDXGIAdapter> adapter;
-                  if (dxgiDevice) dxgiDevice->GetAdapter(&adapter);
+                  if (FAILED(dxgiDevice->GetAdapter(&adapter))) return;
                   ComPtr<IDXGIFactory2> factory;
-                  if (adapter) adapter->GetParent(IID_PPV_ARGS(&factory));
+                  if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return;
 
                   DXGI_SWAP_CHAIN_DESC1 scd{};
                   scd.Width = m_renderW;
@@ -522,47 +518,43 @@ jobs:
                   scd.BufferCount = 3;
                   scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
-                  if (factory && m_d3dDevice && m_window) {
-                      factory->CreateSwapChainForCoreWindow(m_d3dDevice.Get(), winrt::get_unknown(m_window), &scd, nullptr, &m_swapChain);
+                  if (FAILED(factory->CreateSwapChainForCoreWindow(m_d3dDevice.Get(), winrt::get_unknown(m_window), &scd, nullptr, &m_swapChain))) {
+                      return;
                   }
 
-                  D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, reinterpret_cast<void**>(m_d2dFactory.GetAddressOf()));
-                  if (m_d2dFactory && dxgiDevice) {
-                      m_d2dFactory->CreateDevice(dxgiDevice.Get(), m_d2dDevice.GetAddressOf());
-                  }
-                  if (m_d2dDevice) {
-                      m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, m_d2dContext.GetAddressOf());
-                  }
+                  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, reinterpret_cast<void**>(m_d2dFactory.GetAddressOf())))) return;
+                  if (FAILED(m_d2dFactory->CreateDevice(dxgiDevice.Get(), m_d2dDevice.GetAddressOf()))) return;
+                  if (FAILED(m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, m_d2dContext.GetAddressOf()))) return;
 
                   ComPtr<IDXGISurface> backBuffer;
-                  if (m_swapChain && m_d2dContext && SUCCEEDED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
-                      D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
-                          D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                          D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                      m_d2dContext->CreateBitmapFromDxgiSurface(backBuffer.Get(), &bp, m_d2dTarget.GetAddressOf());
-                      m_d2dContext->SetTarget(m_d2dTarget.Get());
+                  if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) return;
+
+                  D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                      D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                  if (FAILED(m_d2dContext->CreateBitmapFromDxgiSurface(backBuffer.Get(), &bp, m_d2dTarget.GetAddressOf()))) return;
+                  m_d2dContext->SetTarget(m_d2dTarget.Get());
+                  m_d2dContext->SetDpi(96.0f, 96.0f);
+
+                  if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(m_dwriteFactory.GetAddressOf())))) {
+                      m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24.0f, L"pt-BR", &m_titleFmt);
+                      m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 19.0f, L"pt-BR", &m_subFmt);
+                      m_dwriteFactory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.0f, L"pt-BR", &m_bodyFmt);
+                      m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"pt-BR", &m_smallFmt);
+                      if (m_titleFmt) m_titleFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                      if (m_smallFmt) m_smallFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                   }
 
-                  float scale = (float)m_renderH / 1080.0f;
-                  DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(m_dwriteFactory.GetAddressOf()));
-                  if (m_dwriteFactory) {
-                      m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 30.0f * scale, L"pt-BR", &m_titleFmt);
-                      m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22.0f * scale, L"pt-BR", &m_subFmt);
-                      m_dwriteFactory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f * scale, L"pt-BR", &m_bodyFmt);
-                      m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 18.0f * scale, L"pt-BR", &m_smallFmt);
-                  }
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.07f, 0.11f), &m_brushBg);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.09f, 0.13f, 0.19f), &m_brushPanel);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.14f, 0.20f, 0.29f), &m_brushCard);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.14f, 0.65f, 0.38f), &m_brushAccent);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.76f, 0.22f), &m_brushGold);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.34f, 0.24f), &m_brushWarn);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.97f, 0.99f), &m_brushText);
+                  m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.68f, 0.76f, 0.86f), &m_brushMuted);
 
-                  if (m_d2dContext) {
-                      m_d2dContext->SetDpi(96.0f * scale, 96.0f * scale);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.07f, 0.10f), &m_brushBg);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.09f, 0.12f, 0.17f), &m_brushPanel);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.13f, 0.18f, 0.25f), &m_brushCard);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.13f, 0.62f, 0.35f), &m_brushAccent);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.74f, 0.20f), &m_brushGold);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.35f, 0.25f), &m_brushWarn);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.96f, 0.98f), &m_brushText);
-                      m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.62f, 0.70f, 0.80f), &m_brushMuted);
-                  }
+                  m_graphicsReady = (m_d2dTarget != nullptr && m_swapChain != nullptr && m_brushBg != nullptr);
               }
 
               void OpenFilePickerAsync() {
@@ -621,7 +613,7 @@ jobs:
                   switch (idx) {
                       case 0: ApplyPreset(g_cfg.presetIndex + dir); return;
                       case 1: g_cfg.fpsIndex = (g_cfg.fpsIndex + dir + 3) % 3; break;
-                      case 2: g_cfg.resIndex = (g_cfg.resIndex + dir + 3) % 3; g_reinitGraphics = true; break;
+                      case 2: g_cfg.resIndex = (g_cfg.resIndex + dir + 3) % 3; break;
                       case 3: g_cfg.assetQuality = (g_cfg.assetQuality + dir + 3) % 3; break;
                       case 4: g_cfg.shaderProfile = (g_cfg.shaderProfile + dir + 2) % 2; break;
                       case 5: g_cfg.freeCamera = !g_cfg.freeCamera; break;
@@ -629,7 +621,7 @@ jobs:
                       case 7: g_cfg.dpadShortcuts = !g_cfg.dpadShortcuts; break;
                   }
                   SaveSettings();
-                  SetBanner(L"Opcoes do Remake salvas em remake_settings.ini.");
+                  SetBanner(L"Opcao salva em remake_settings.ini.");
               }
 
               void PollGamepad() {
@@ -679,11 +671,11 @@ jobs:
                               }
                           }
                           if (has) std::thread([chosen]() { InspectAndTestPackage(chosen.fullPath, chosen.name); }).detach();
-                          else SetBanner(L"Nenhum arquivo encontrado. Aperte [X] para buscar ou envie para LocalState.");
+                          else SetBanner(L"Sem arquivos em LocalState. Aperte [X] ou envie via Portal.");
                       }
                       if (wasPressed(GamepadButtons::Y)) {
                           ScanLocalFiles();
-                          SetBanner(L"Arquivos atualizados em LocalState e LocalState\\Addons.");
+                          SetBanner(L"Arquivos atualizados.");
                       }
                   } else if (g_activeTab == 1) {
                       if (up) g_selectedOpt = (g_selectedOpt + 7) % 8;
@@ -697,7 +689,7 @@ jobs:
                       }
                       if (wasPressed(GamepadButtons::Y)) {
                           ScanLocalFiles();
-                          SetBanner(L"Diagnostico e arquivos atualizados.");
+                          SetBanner(L"Diagnostico atualizado.");
                       }
                   }
 
@@ -710,33 +702,32 @@ jobs:
               }
 
               void Render() {
-                  if (g_reinitGraphics.exchange(false)) {
-                      InitGraphics();
-                  }
-                  if (!m_d2dContext || !m_swapChain) return;
+                  InitGraphicsOnce();
+                  if (!m_graphicsReady || !m_d2dContext || !m_d2dTarget || !m_swapChain) return;
+
+                  m_d2dContext->SetTarget(m_d2dTarget.Get());
                   m_d2dContext->BeginDraw();
-                  m_d2dContext->Clear(D2D1::ColorF(0.05f, 0.07f, 0.10f));
+                  m_d2dContext->Clear(D2D1::ColorF(0.05f, 0.07f, 0.11f));
 
-                  DrawRoundedBox(40, 28, 1840, 82, m_brushPanel.Get(), 10.0f);
-                  DrawRoundedBox(40, 28, 12, 82, m_brushGold.Get(), 4.0f);
-                  std::wstring title = L"ZELDA: OCARINA OF TIME (SWITCH 2 REMAKE)  |  SERIES S MAX";
-                  m_d2dContext->DrawText(title.c_str(), (UINT32)title.size(), m_titleFmt.Get(), D2D1::RectF(72, 48, 1180, 95), m_brushText.Get());
+                  // Cabecalho superior limpo (sem sobreposicao)
+                  DrawRoundedBox(36, 24, 1848, 74, m_brushPanel.Get(), 10.0f);
+                  DrawRoundedBox(36, 24, 10, 74, m_brushGold.Get(), 4.0f);
+                  std::wstring title = L"ZELDA OoT REMAKE | SERIES S";
+                  m_d2dContext->DrawText(title.c_str(), (UINT32)title.size(), m_titleFmt.Get(), D2D1::RectF(62, 46, 780, 82), m_brushText.Get());
 
-                  const wchar_t* tabs[3] = { L"[LB] 1. Remake & Dados", L"2. Opcoes Remake", L"3. Hardware [RB]" };
+                  const wchar_t* tabs[3] = { L"[LB] 1. Pacotes", L"2. Opcoes", L"3. Hardware [RB]" };
                   for (int t = 0; t < 3; ++t) {
-                      float tx = 1210.0f + t * 218.0f;
-                      DrawRoundedBox(tx, 42, 206, 54, (g_activeTab == t) ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
-                      m_d2dContext->DrawText(tabs[t], (UINT32)wcslen(tabs[t]), m_smallFmt.Get(), D2D1::RectF(tx + 14, 56, tx + 198, 88), m_brushText.Get());
+                      float tx = 1140.0f + t * 240.0f;
+                      DrawRoundedBox(tx, 36, 224, 50, (g_activeTab == t) ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
+                      m_d2dContext->DrawText(tabs[t], (UINT32)wcslen(tabs[t]), m_smallFmt.Get(), D2D1::RectF(tx + 14, 52, tx + 210, 78), m_brushText.Get());
                   }
 
-                  unsigned long long usedMB = 0, limitMB = 5120;
-                  try {
-                      using winrt::Windows::System::MemoryManager;
-                      usedMB = MB(MemoryManager::AppMemoryUsage());
-                      limitMB = MB(MemoryManager::AppMemoryUsageLimit());
-                  } catch (...) {}
+                  unsigned long long usedMB = 0;
+                  unsigned long long limitMB = GetReportedLimitMB();
+                  try { usedMB = MB(winrt::Windows::System::MemoryManager::AppMemoryUsage()); } catch (...) {}
 
-                  DrawRoundedBox(40, 124, 1840, 56, m_brushPanel.Get(), 8.0f);
+                  // Barra de status + RAM (sem quebra de linha)
+                  DrawRoundedBox(36, 110, 1848, 52, m_brushPanel.Get(), 8.0f);
                   std::wstring bannerCopy;
                   std::vector<FileEntry> pkgsCopy, addonsCopy;
                   std::vector<std::wstring> linesCopy;
@@ -753,113 +744,127 @@ jobs:
                       loadedMBcopy = g_loadedPkgMB;
                       selPkgCopy = g_selectedPkg;
                   }
-                  m_d2dContext->DrawText(bannerCopy.c_str(), (UINT32)bannerCopy.size(), m_bodyFmt.Get(), D2D1::RectF(62, 139, 1340, 170), m_brushGold.Get());
+
+                  m_d2dContext->DrawText(bannerCopy.c_str(), (UINT32)bannerCopy.size(), m_smallFmt.Get(), D2D1::RectF(56, 128, 1260, 152), m_brushGold.Get());
 
                   wchar_t ramLabel[96];
-                  swprintf_s(ramLabel, L"RAM Series S: %llu / %llu MB", usedMB, limitMB);
-                  m_d2dContext->DrawText(ramLabel, (UINT32)wcslen(ramLabel), m_smallFmt.Get(), D2D1::RectF(1360, 139, 1620, 168), m_brushText.Get());
-                  DrawRoundedBox(1625, 141, 230, 22, m_brushCard.Get(), 6.0f);
+                  swprintf_s(ramLabel, L"RAM: %llu/%llu MB", usedMB, limitMB);
+                  m_d2dContext->DrawText(ramLabel, (UINT32)wcslen(ramLabel), m_smallFmt.Get(), D2D1::RectF(1285, 128, 1545, 152), m_brushText.Get());
+                  DrawRoundedBox(1555, 125, 310, 22, m_brushCard.Get(), 6.0f);
                   float ratio = limitMB > 0 ? (std::min)(1.0f, (float)usedMB / (float)limitMB) : 0.0f;
-                  float barW = (std::max)(8.0f, 230.0f * ratio);
-                  DrawRoundedBox(1625, 141, barW, 22, (ratio > 0.8f) ? m_brushWarn.Get() : m_brushAccent.Get(), 6.0f);
+                  float barW = (std::max)(10.0f, 310.0f * ratio);
+                  DrawRoundedBox(1555, 125, barW, 22, (ratio > 0.8f) ? m_brushWarn.Get() : m_brushAccent.Get(), 6.0f);
 
                   if (g_activeTab == 0) {
-                      DrawRoundedBox(40, 198, 860, 840, m_brushPanel.Get(), 10.0f);
-                      std::wstring leftHdr = L"PACOTES DO REMAKE  -  [A] Validar  [X] Buscar  [Y] Atualizar";
-                      m_d2dContext->DrawText(leftHdr.c_str(), (UINT32)leftHdr.size(), m_subFmt.Get(), D2D1::RectF(64, 218, 880, 255), m_brushText.Get());
+                      DrawRoundedBox(36, 178, 860, 864, m_brushPanel.Get(), 10.0f);
+                      std::wstring leftHdr = L"PACOTES DO REMAKE  |  [A] Validar  [X] Buscar  [Y] Atualizar";
+                      m_d2dContext->DrawText(leftHdr.c_str(), (UINT32)leftHdr.size(), m_subFmt.Get(), D2D1::RectF(60, 198, 875, 228), m_brushText.Get());
 
                       if (pkgsCopy.empty()) {
                           std::wstring guide = L"Nenhum pacote encontrado em LocalState.\n\n"
                                                L"Como adicionar:\n"
-                                               L"  [X] Abrir Seletor de Arquivos (USB ou HD)\n"
+                                               L"  [X] Abrir seletor de arquivos (USB / HD)\n"
                                                L"  [Y] Atualizar apos enviar via Device Portal\n\n"
-                                               L"Extensoes listadas: .pak, .bin, .dat, .otr, .o2r,\n"
-                                               L".nsp, .xci, .iso (addons em LocalState\\Addons).";
-                          m_d2dContext->DrawText(guide.c_str(), (UINT32)guide.size(), m_bodyFmt.Get(), D2D1::RectF(64, 275, 870, 560), m_brushMuted.Get());
+                                               L"Formatos: .pak, .bin, .dat, .otr, .o2r, .nsp, .xci, .iso\n"
+                                               L"Addons: .zip e .patch em LocalState\\Addons";
+                          m_d2dContext->DrawText(guide.c_str(), (UINT32)guide.size(), m_bodyFmt.Get(), D2D1::RectF(60, 255, 865, 560), m_brushMuted.Get());
                       } else {
-                          float y = 270.0f;
-                          for (size_t i = 0; i < pkgsCopy.size() && i < 10; ++i) {
+                          float y = 250.0f;
+                          for (size_t i = 0; i < pkgsCopy.size() && i < 11; ++i) {
                               bool sel = ((int)i == selPkgCopy);
-                              DrawRoundedBox(60, y, 820, 48, sel ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
+                              DrawRoundedBox(56, y, 820, 48, sel ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
                               wchar_t row[256];
-                              swprintf_s(row, L"%s  %ls   (%.1f MB)", sel ? L">" : L" ", pkgsCopy[i].name.c_str(), pkgsCopy[i].sizeBytes / (1024.0 * 1024.0));
-                              m_d2dContext->DrawText(row, (UINT32)wcslen(row), m_bodyFmt.Get(), D2D1::RectF(76, y + 11, 865, y + 40), m_brushText.Get());
+                              swprintf_s(row, L"%s %ls (%.1f MB)", sel ? L">" : L" ", pkgsCopy[i].name.c_str(), pkgsCopy[i].sizeBytes / (1024.0 * 1024.0));
+                              m_d2dContext->DrawText(row, (UINT32)wcslen(row), m_bodyFmt.Get(), D2D1::RectF(72, y + 14, 860, y + 40), m_brushText.Get());
                               y += 56.0f;
                           }
                       }
 
-                      DrawRoundedBox(920, 198, 960, 340, m_brushPanel.Get(), 10.0f);
-                      std::wstring infoHdr = L"PERFIL ATIVO  |  OCARINA OF TIME (SWITCH 2 REMAKE -> SERIES S)";
-                      m_d2dContext->DrawText(infoHdr.c_str(), (UINT32)infoHdr.size(), m_subFmt.Get(), D2D1::RectF(944, 218, 1850, 255), m_brushGold.Get());
+                      // Cartao Perfil Ativo (conteudo bem abaixo do cabecalho)
+                      DrawRoundedBox(916, 178, 968, 330, m_brushPanel.Get(), 10.0f);
+                      std::wstring infoHdr = L"PERFIL ATIVO  |  OCARINA OF TIME (SERIES S)";
+                      m_d2dContext->DrawText(infoHdr.c_str(), (UINT32)infoHdr.size(), m_subFmt.Get(), D2D1::RectF(940, 198, 1855, 228), m_brushGold.Get());
+
+                      UINT targetW = 1920, targetH = 1080;
+                      GetTargetResolution(targetW, targetH);
+                      const wchar_t* fpsNames[3] = { L"30 FPS", L"60 FPS", L"120 FPS" };
 
                       wchar_t statusTxt[512];
-                      swprintf_s(statusTxt, L"Pacote:     %ls (%llu MB)\nAlvo:       %u x %u (SwapChain 3x FlipDiscard)\nOrcamento:  %llu MB seguros (teto %llu MB)\nAddons:     %zu arquivo(s) em LocalState\\Addons",
-                                 loadedNameCopy.c_str(), loadedMBcopy, m_renderW, m_renderH, GetSafeMemoryBudgetMB(), limitMB, addonsCopy.size());
-                      m_d2dContext->DrawText(statusTxt, (UINT32)wcslen(statusTxt), m_bodyFmt.Get(), D2D1::RectF(944, 268, 1850, 410), m_brushText.Get());
+                      swprintf_s(statusTxt,
+                                 L"Pacote:     %ls (%llu MB)\n"
+                                 L"Perfil:     %u x %u @ %ls\n"
+                                 L"Orcamento:  %llu MB seguros (Limite: %llu MB)\n"
+                                 L"Addons:     %zu arquivo(s) em LocalState\\Addons",
+                                 loadedNameCopy.c_str(), loadedMBcopy,
+                                 targetW, targetH, fpsNames[g_cfg.fpsIndex],
+                                 GetSafeMemoryBudgetMB(), limitMB,
+                                 addonsCopy.size());
+                      m_d2dContext->DrawText(statusTxt, (UINT32)wcslen(statusTxt), m_bodyFmt.Get(), D2D1::RectF(940, 248, 1855, 410), m_brushText.Get());
 
                       if (!addonsCopy.empty()) {
-                          float ay = 405.0f;
+                          float ay = 415.0f;
                           for (size_t a = 0; a < addonsCopy.size() && a < 3; ++a) {
                               wchar_t aRow[256];
                               swprintf_s(aRow, L"  - %ls (%.1f MB)", addonsCopy[a].name.c_str(), addonsCopy[a].sizeBytes / (1024.0 * 1024.0));
-                              m_d2dContext->DrawText(aRow, (UINT32)wcslen(aRow), m_smallFmt.Get(), D2D1::RectF(944, ay, 1850, ay + 28), m_brushMuted.Get());
-                              ay += 30.0f;
+                              m_d2dContext->DrawText(aRow, (UINT32)wcslen(aRow), m_smallFmt.Get(), D2D1::RectF(940, ay, 1855, ay + 24), m_brushMuted.Get());
+                              ay += 26.0f;
                           }
                       }
 
-                      DrawRoundedBox(920, 558, 960, 480, m_brushPanel.Get(), 10.0f);
+                      // Log de diagnostico
+                      DrawRoundedBox(916, 526, 968, 516, m_brushPanel.Get(), 10.0f);
                       std::wstring logHdr = L"LOG DE DIAGNOSTICO";
-                      m_d2dContext->DrawText(logHdr.c_str(), (UINT32)logHdr.size(), m_subFmt.Get(), D2D1::RectF(944, 574, 1850, 608), m_brushText.Get());
-                      float ly = 615.0f;
-                      size_t startIdx = linesCopy.size() > 14 ? linesCopy.size() - 14 : 0;
+                      m_d2dContext->DrawText(logHdr.c_str(), (UINT32)logHdr.size(), m_subFmt.Get(), D2D1::RectF(940, 544, 1855, 574), m_brushText.Get());
+                      float ly = 584.0f;
+                      size_t startIdx = linesCopy.size() > 15 ? linesCopy.size() - 15 : 0;
                       for (size_t i = startIdx; i < linesCopy.size(); ++i) {
-                          m_d2dContext->DrawText(linesCopy[i].c_str(), (UINT32)linesCopy[i].size(), m_bodyFmt.Get(), D2D1::RectF(944, ly, 1860, ly + 26), m_brushMuted.Get());
-                          ly += 27.0f;
+                          m_d2dContext->DrawText(linesCopy[i].c_str(), (UINT32)linesCopy[i].size(), m_bodyFmt.Get(), D2D1::RectF(940, ly, 1860, ly + 26), m_brushMuted.Get());
+                          ly += 28.0f;
                       }
                   } else if (g_activeTab == 1) {
-                      DrawRoundedBox(40, 198, 1840, 840, m_brushPanel.Get(), 10.0f);
-                      std::wstring optHdr = L"OPCOES DO REMAKE  -  [Y] Cicla Preset Rapido Series S  |  [Esquerda/Direita ou A] Ajusta";
-                      m_d2dContext->DrawText(optHdr.c_str(), (UINT32)optHdr.size(), m_subFmt.Get(), D2D1::RectF(68, 214, 1840, 250), m_brushGold.Get());
+                      DrawRoundedBox(36, 178, 1848, 864, m_brushPanel.Get(), 10.0f);
+                      std::wstring optHdr = L"OPCOES DO REMAKE  |  [Y] Cicla Preset  |  [Esquerda/Direita ou A] Ajusta";
+                      m_d2dContext->DrawText(optHdr.c_str(), (UINT32)optHdr.size(), m_subFmt.Get(), D2D1::RectF(62, 198, 1850, 228), m_brushGold.Get());
 
                       const wchar_t* preLabels[3] = { L"Performance (1080p / 120 FPS)", L"Equilibrio Series S (1440p / 60 FPS)", L"Alta Carga (4K / 60 FPS)" };
                       const wchar_t* fpsLabels[3] = { L"30 FPS", L"60 FPS", L"120 FPS" };
                       const wchar_t* resLabels[3] = { L"1080p (1920x1080)", L"1440p (2560x1440)", L"4K (3840x2160)" };
-                      const wchar_t* qualLabels[3] = { L"Economia RAM (2 GB)", L"Perfil Series S (3 GB)", L"Maximo Seguro" };
+                      const wchar_t* qualLabels[3] = { L"Economia RAM", L"Perfil Series S", L"Maximo Seguro" };
                       const wchar_t* shdLabels[2] = { L"Shaders Leves", L"Direct3D 12 Series S" };
 
                       struct OptRow { std::wstring name; std::wstring val; std::wstring desc; };
                       OptRow rows[8] = {
-                          { L"Preset Rapido Series S", preLabels[g_cfg.presetIndex], L"Aplica combinacao pronta de resolucao, FPS e orcamento de memoria." },
-                          { L"Taxa de Quadros (FPS)", fpsLabels[g_cfg.fpsIndex], L"Alvo de taxa de atualizacao para o remake no Series S." },
-                          { L"Resolucao de Renderizacao", resLabels[g_cfg.resIndex], L"Ajusta o buffer de apresentacao (FlipDiscard triplo)." },
-                          { L"Orcamento de Assets / RAM", qualLabels[g_cfg.assetQuality], L"Define o limite de teste de memoria para evitar encerramento pelo UWP." },
-                          { L"Perfil de Shaders", shdLabels[g_cfg.shaderProfile], L"Seleciona o perfil grafico D3D12 para o hardware do console." },
-                          { L"Camera Livre (Stick Direito)", g_cfg.freeCamera ? L"Ativada" : L"Padrao", L"Controle de camera pelo analogico direito." },
-                          { L"Mira Moderna (Gatilhos LT/RT)", g_cfg.modernAim ? L"Ativada" : L"Classico", L"Mapeamento de mira e acoes nos gatilhos." },
-                          { L"Atalhos Rapidos no D-Pad", g_cfg.dpadShortcuts ? L"Ativado" : L"Desativado", L"Acesso rapido a itens pelo direcional digital." }
+                          { L"Preset Rapido Series S", preLabels[g_cfg.presetIndex], L"Aplica combinacao pronta de resolucao, FPS e memoria." },
+                          { L"Taxa de Quadros (FPS)", fpsLabels[g_cfg.fpsIndex], L"Alvo de taxa de atualizacao para o remake." },
+                          { L"Resolucao Alvo", resLabels[g_cfg.resIndex], L"Perfil de resolucao salvo em remake_settings.ini." },
+                          { L"Orcamento de Assets / RAM", qualLabels[g_cfg.assetQuality], L"Limita o teste de alocacao para evitar fechamento do app." },
+                          { L"Perfil de Shaders", shdLabels[g_cfg.shaderProfile], L"Perfil grafico D3D12 para o console." },
+                          { L"Camera Livre (Stick Direito)", g_cfg.freeCamera ? L"Ativada" : L"Padrao", L"Controle de camera no analogico direito." },
+                          { L"Mira Moderna (Gatilhos)", g_cfg.modernAim ? L"Ativada" : L"Classico", L"Mira e acoes nos gatilhos LT/RT." },
+                          { L"Atalhos no D-Pad", g_cfg.dpadShortcuts ? L"Ativado" : L"Desativado", L"Atalhos de itens no direcional digital." }
                       };
 
-                      float oy = 258.0f;
+                      float oy = 244.0f;
                       for (int i = 0; i < 8; ++i) {
                           bool sel = (i == g_selectedOpt);
-                          DrawRoundedBox(68, oy, 1784, 90, sel ? m_brushCard.Get() : m_brushBg.Get(), 8.0f);
-                          if (sel) DrawRoundedBox(68, oy, 10, 90, m_brushAccent.Get(), 4.0f);
+                          DrawRoundedBox(62, oy, 1796, 92, sel ? m_brushCard.Get() : m_brushBg.Get(), 8.0f);
+                          if (sel) DrawRoundedBox(62, oy, 10, 92, m_brushAccent.Get(), 4.0f);
 
-                          m_d2dContext->DrawText(rows[i].name.c_str(), (UINT32)rows[i].name.size(), m_subFmt.Get(), D2D1::RectF(96, oy + 12, 920, oy + 44), m_brushText.Get());
-                          m_d2dContext->DrawText(rows[i].desc.c_str(), (UINT32)rows[i].desc.size(), m_smallFmt.Get(), D2D1::RectF(96, oy + 48, 1220, oy + 78), m_brushMuted.Get());
+                          m_d2dContext->DrawText(rows[i].name.c_str(), (UINT32)rows[i].name.size(), m_subFmt.Get(), D2D1::RectF(88, oy + 14, 780, oy + 42), m_brushText.Get());
+                          m_d2dContext->DrawText(rows[i].desc.c_str(), (UINT32)rows[i].desc.size(), m_smallFmt.Get(), D2D1::RectF(88, oy + 52, 1160, oy + 78), m_brushMuted.Get());
 
                           std::wstring valStr = L"<  " + rows[i].val + L"  >";
-                          m_d2dContext->DrawText(valStr.c_str(), (UINT32)valStr.size(), m_subFmt.Get(), D2D1::RectF(1230, oy + 26, 1825, oy + 64), sel ? m_brushGold.Get() : m_brushAccent.Get());
-                          oy += 97.0f;
+                          m_d2dContext->DrawText(valStr.c_str(), (UINT32)valStr.size(), m_subFmt.Get(), D2D1::RectF(1180, oy + 32, 1835, oy + 62), sel ? m_brushGold.Get() : m_brushAccent.Get());
+                          oy += 98.0f;
                       }
                   } else {
-                      DrawRoundedBox(40, 198, 1840, 840, m_brushPanel.Get(), 10.0f);
-                      std::wstring hwHdr = L"HARDWARE & SONDA SERIES S  -  Aperte [A] para rodar Sonda de 512 MB + D3D12";
-                      m_d2dContext->DrawText(hwHdr.c_str(), (UINT32)hwHdr.size(), m_subFmt.Get(), D2D1::RectF(68, 220, 1840, 260), m_brushGold.Get());
+                      DrawRoundedBox(36, 178, 1848, 864, m_brushPanel.Get(), 10.0f);
+                      std::wstring hwHdr = L"HARDWARE & SONDA SERIES S  |  [A] Rodar Sonda D3D12 + RAM";
+                      m_d2dContext->DrawText(hwHdr.c_str(), (UINT32)hwHdr.size(), m_subFmt.Get(), D2D1::RectF(62, 198, 1850, 228), m_brushGold.Get());
 
-                      float ly = 278.0f;
+                      float ly = 250.0f;
                       for (const auto& line : linesCopy) {
-                          m_d2dContext->DrawText(line.c_str(), (UINT32)line.size(), m_bodyFmt.Get(), D2D1::RectF(68, ly, 1850, ly + 28), m_brushText.Get());
+                          m_d2dContext->DrawText(line.c_str(), (UINT32)line.size(), m_bodyFmt.Get(), D2D1::RectF(62, ly, 1850, ly + 26), m_brushText.Get());
                           ly += 29.0f;
                       }
                   }
