@@ -44,9 +44,6 @@ jobs:
           #define NOMINMAX
           #endif
           #include <windows.h>
-          #include <d3d12.h>
-          #include <dxgi1_6.h>
-          #include <wrl/client.h>
           #include <winrt/Windows.Foundation.h>
           #include <winrt/Windows.Foundation.Collections.h>
           #include <winrt/Windows.Storage.h>
@@ -58,7 +55,6 @@ jobs:
           #include <cstring>
           #include <mutex>
           #include <string>
-          #include <thread>
           #include <vector>
 
           struct FileEntry {
@@ -332,6 +328,15 @@ jobs:
               SetBanner(L"Pacote validado: " + displayName + L" (" + std::to_wstring(sizeMB) + L" MB).");
               g_busy = false;
           }
+          '@ | Set-Content -Path src\RemakeCore.hpp -Encoding utf8NoBOM
+
+          @'
+          #pragma once
+          #include "RemakeCore.hpp"
+          #include <d3d12.h>
+          #include <dxgi1_6.h>
+          #include <wrl/client.h>
+          #include <thread>
 
           inline void RunMemoryAndGpuProbe() {
               if (g_busy) return;
@@ -422,10 +427,11 @@ jobs:
               }
               L("Pasta LocalState: %ls", GetLocalPath().c_str());
           }
-          '@ | Set-Content -Path src\RemakeEngine.hpp -Encoding utf8NoBOM
+          '@ | Set-Content -Path src\SeriesSProbe.hpp -Encoding utf8NoBOM
 
           @'
-          #include "RemakeEngine.hpp"
+          #include "RemakeCore.hpp"
+          #include "SeriesSProbe.hpp"
           #include <d3d11_3.h>
           #include <d2d1_3.h>
           #include <dwrite_3.h>
@@ -434,6 +440,7 @@ jobs:
           #include <winrt/Windows.UI.Core.h>
           #include <winrt/Windows.Storage.Pickers.h>
           #include <winrt/Windows.Gaming.Input.h>
+          #include <thread>
 
           using namespace winrt;
           using namespace winrt::Windows::ApplicationModel::Core;
@@ -936,7 +943,8 @@ jobs:
             </ItemDefinitionGroup>
             <ItemGroup>
               <ClCompile Include="src\App.cpp" />
-              <ClInclude Include="src\RemakeEngine.hpp" />
+              <ClInclude Include="src\RemakeCore.hpp" />
+              <ClInclude Include="src\SeriesSProbe.hpp" />
             </ItemGroup>
             <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
           </Project>
