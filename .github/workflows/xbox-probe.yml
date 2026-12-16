@@ -62,6 +62,7 @@ jobs:
               std::wstring fullPath;
               unsigned long long sizeBytes = 0;
               bool isAddon = false;
+              bool isZipRom = false;
           };
 
           struct RemakeSettings {
@@ -86,9 +87,8 @@ jobs:
           inline int g_selectedOpt = 0;
           inline std::wstring g_loadedPkgName = L"Nenhum";
           inline unsigned long long g_loadedPkgMB = 0;
-          inline std::wstring g_statusBanner = L"[LB/RB] Abas | [D-Pad] Mover | [A] Validar/Alternar | [X] Buscar | [Y] Atualizar";
+          inline std::wstring g_statusBanner = L"[LB/RB] Abas | [D-Pad] Mover | [A] Validar | [X] Buscar (.zip/ROM) | [Y] Atualizar";
           inline std::atomic<bool> g_busy{ false };
-          inline std::atomic<bool> g_reinitGraphics{ false };
           inline FILE* g_log = nullptr;
 
           inline std::wstring ToWide(const char* utf8) {
@@ -149,6 +149,36 @@ jobs:
               } catch (...) {
                   return L"";
               }
+          }
+
+          inline bool GetFreeSpaceBytesForPath(const std::wstring& targetPath, unsigned long long& outFreeBytes) {
+              outFreeBytes = 0;
+              if (targetPath.empty()) return false;
+              std::wstring dir = targetPath;
+              DWORD attrs = GetFileAttributesW(dir.c_str());
+              if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                  size_t pos = dir.find_last_of(L"\\/");
+                  if (pos != std::wstring::npos) dir = dir.substr(0, pos);
+              }
+              ULARGE_INTEGER avail{}, total{}, freeBytes{};
+              if (GetDiskFreeSpaceExW(dir.c_str(), &avail, &total, &freeBytes)) {
+                  outFreeBytes = avail.QuadPart;
+                  return true;
+              }
+              return false;
+          }
+
+          inline bool HasEnoughStorage(const std::wstring& targetPath, unsigned long long requiredBytes, unsigned long long& outFreeMB, unsigned long long& outReqMB) {
+              unsigned long long freeBytes = 0;
+              outFreeMB = 0;
+              outReqMB = (requiredBytes + ((1ull << 20) - 1)) >> 20;
+              if (!GetFreeSpaceBytesForPath(targetPath, freeBytes)) {
+                  return false;
+              }
+              outFreeMB = MB(freeBytes);
+              const unsigned long long safetyPad = 64ull << 20; // 64 MB de folga minima no volume
+              unsigned long long needed = requiredBytes + safetyPad;
+              return freeBytes >= needed;
           }
 
           inline void SaveSettings() {
@@ -244,10 +274,12 @@ jobs:
                                   ULARGE_INTEGER sz{};
                                   sz.LowPart = fd.nFileSizeLow;
                                   sz.HighPart = fd.nFileSizeHigh;
-                                  if (ext == L".pak" || ext == L".bin" || ext == L".dat" || ext == L".otr" || ext == L".o2r" || ext == L".iso" || ext == L".nsp" || ext == L".xci") {
-                                      foundPkgs.push_back({ name, dir + L"\\" + name, sz.QuadPart, false });
-                                  } else if (ext == L".zip" || ext == L".patch") {
-                                      foundAddons.push_back({ name, dir + L"\\" + name, sz.QuadPart, true });
+                                  if (ext == L".zip") {
+                                      foundPkgs.push_back({ name, dir + L"\\" + name, sz.QuadPart, false, true });
+                                  } else if (ext == L".pak" || ext == L".bin" || ext == L".dat" || ext == L".otr" || ext == L".o2r" || ext == L".iso" || ext == L".nsp" || ext == L".xci") {
+                                      foundPkgs.push_back({ name, dir + L"\\" + name, sz.QuadPart, false, false });
+                                  } else if (ext == L".patch") {
+                                      foundAddons.push_back({ name, dir + L"\\" + name, sz.QuadPart, true, false });
                                   }
                               }
                           } while (FindNextFileW(hFind, &fd));
@@ -265,7 +297,18 @@ jobs:
           inline void InspectAndTestPackage(const std::wstring& path, const std::wstring& displayName) {
               if (g_busy) return;
               g_busy = true;
-              SetBanner(L"Validando: " + displayName);
+
+              unsigned long long freeMB = 0, reqMB = 0;
+              const unsigned long long minStartReserve = 64ull << 20;
+              if (!HasEnoughStorage(path, minStartReserve, freeMB, reqMB)) {
+                  L("PARADO ANTES DE INICIAR: sem espaco livre suficiente em %ls (livre: %llu MB, minimo exigido: %llu MB).",
+                    path.c_str(), freeMB, (minStartReserve >> 20) + 64);
+                  SetBanner(L"SEM ESPACO NO ARMAZENAMENTO (" + std::to_wstring(freeMB) + L" MB livres). Operacao cancelada!");
+                  g_busy = false;
+                  return;
+              }
+
+              SetBanner(L"Validando ROM/pacote: " + displayName);
               L("=== Validando Pacote: %ls ===", displayName.c_str());
 
               FILE* f = nullptr;
@@ -292,13 +335,23 @@ jobs:
               size_t hdrRead = fread(header, 1, sizeof(header), f);
               _fseeki64(f, 0, SEEK_SET);
 
+              bool isZip = (GetLowerExt(displayName) == L".zip") || (hdrRead >= 2 && header[0] == 'P' && header[1] == 'K');
               unsigned long long sizeMB = (unsigned long long)(size >> 20);
               unsigned long long safeBudgetMB = GetSafeMemoryBudgetMB();
               unsigned long long capMB = std::min<unsigned long long>(safeBudgetMB, (g_cfg.assetQuality == 0) ? 128 : (g_cfg.assetQuality == 1 ? 192 : safeBudgetMB));
               size_t testAllocBytes = (size_t)std::min<unsigned long long>((unsigned long long)size, capMB << 20);
 
-              L("Tamanho: %llu MB | Cabecalho: %02X %02X %02X %02X (%zuB)", sizeMB, header[0], header[1], header[2], header[3], hdrRead);
-              L("Orcamento seguro: %llu MB | Alvo teste: %zu MB", safeBudgetMB, testAllocBytes >> 20);
+              if (!HasEnoughStorage(path, (unsigned long long)testAllocBytes, freeMB, reqMB)) {
+                  fclose(f);
+                  L("PARADO ANTES DE INICIAR: armazenamento insuficiente para %llu MB (livre: %llu MB).", reqMB, freeMB);
+                  SetBanner(L"SEM ESPACO LIVRE (" + std::to_wstring(freeMB) + L" MB livres / " + std::to_wstring(reqMB) + L" MB necessarios).");
+                  g_busy = false;
+                  return;
+              }
+
+              L("Tipo: %s | Tamanho: %llu MB | Espaco livre: %llu MB | Cabecalho: %02X %02X %02X %02X (%zuB)",
+                isZip ? "ZIP ROM" : "PACOTE/ROM", sizeMB, freeMB, header[0], header[1], header[2], header[3], hdrRead);
+              L("Orcamento RAM seguro: %llu MB | Alvo teste: %zu MB", safeBudgetMB, testAllocBytes >> 20);
 
               if (testAllocBytes > 0) {
                   unsigned char* buf = (unsigned char*)VirtualAlloc(nullptr, testAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -311,7 +364,7 @@ jobs:
                           totalRead += got;
                           if (got < toRead) break;
                       }
-                      L("Leitura em blocos de 8 MB: %zu MB lidos", totalRead >> 20);
+                      L("Leitura em blocos de 8 MB: %zu MB lidos em RAM", totalRead >> 20);
                       Sleep(600);
                       VirtualFree(buf, 0, MEM_RELEASE);
                       L("Buffer liberado.");
@@ -344,6 +397,15 @@ jobs:
           inline void RunMemoryAndGpuProbe() {
               if (g_busy) return;
               g_busy = true;
+
+              unsigned long long freeMB = 0, reqMB = 0;
+              if (!HasEnoughStorage(GetLocalPath(), 64ull << 20, freeMB, reqMB)) {
+                  L("PARADO ANTES DE INICIAR: sem espaco livre suficiente no armazenamento (livre: %llu MB).", freeMB);
+                  SetBanner(L"SEM ESPACO NO ARMAZENAMENTO (" + std::to_wstring(freeMB) + L" MB livres). Sonda cancelada!");
+                  g_busy = false;
+                  return;
+              }
+
               unsigned long long safeBudgetMB = GetSafeMemoryBudgetMB();
               SetBanner(L"Rodando sonda de memoria e D3D12...");
               L("=== Teste Intensivo Series S (D3D12 + RAM) ===");
@@ -410,6 +472,13 @@ jobs:
                   unsigned long long limitMB = GetReportedLimitMB();
                   L("RAM: %llu / %llu MB (Seguro: %llu MB)", usedMB, limitMB, GetSafeMemoryBudgetMB());
               } catch (...) {}
+
+              unsigned long long freeMB = 0;
+              unsigned long long freeBytes = 0;
+              if (GetFreeSpaceBytesForPath(GetLocalPath(), freeBytes)) {
+                  freeMB = MB(freeBytes);
+                  L("Espaco livre no armazenamento: %llu MB", freeMB);
+              }
 
               Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
               if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) {
@@ -562,14 +631,16 @@ jobs:
                   try {
                       winrt::Windows::Storage::Pickers::FileOpenPicker picker;
                       picker.SuggestedStartLocation(winrt::Windows::Storage::Pickers::PickerLocationId::ComputerFolder);
+                      picker.FileTypeFilter().Append(L".zip");
                       picker.FileTypeFilter().Append(L".pak");
                       picker.FileTypeFilter().Append(L".bin");
                       picker.FileTypeFilter().Append(L".dat");
                       picker.FileTypeFilter().Append(L".otr");
                       picker.FileTypeFilter().Append(L".o2r");
-                      picker.FileTypeFilter().Append(L".zip");
+                      picker.FileTypeFilter().Append(L".patch");
                       picker.FileTypeFilter().Append(L".nsp");
                       picker.FileTypeFilter().Append(L".xci");
+                      picker.FileTypeFilter().Append(L".iso");
 
                       auto op = picker.PickSingleFileAsync();
                       op.Completed([](auto const& asyncOp, auto const& status) {
@@ -579,7 +650,19 @@ jobs:
                                   std::wstring name = file.Name().c_str();
                                   std::wstring ext = GetLowerExt(name);
                                   auto localFolder = winrt::Windows::Storage::ApplicationData::Current().LocalFolder();
-                                  if (ext == L".zip" || ext == L".patch") {
+                                  std::wstring localPath = localFolder.Path().c_str();
+
+                                  unsigned long long fileSize = 0;
+                                  try { fileSize = file.GetBasicPropertiesAsync().get().Size(); } catch (...) {}
+
+                                  unsigned long long freeMB = 0, reqMB = 0;
+                                  if (!HasEnoughStorage(localPath, fileSize, freeMB, reqMB)) {
+                                      L("PARADO ANTES DE INICIAR UPLOAD/COPIA: sem espaco livre em LocalState (livre: %llu MB, necessario: %llu MB).", freeMB, reqMB);
+                                      SetBanner(L"SEM ESPACO LIVRE (" + std::to_wstring(freeMB) + L" MB livres). Envio cancelado!");
+                                      return;
+                                  }
+
+                                  if (ext == L".patch") {
                                       auto addOp = localFolder.CreateFolderAsync(L"Addons", winrt::Windows::Storage::CreationCollisionOption::OpenIfExists);
                                       addOp.Completed([file, name](auto const& fOp, auto const& fStatus) {
                                           if (fStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
@@ -671,7 +754,7 @@ jobs:
                               }
                           }
                           if (has) std::thread([chosen]() { InspectAndTestPackage(chosen.fullPath, chosen.name); }).detach();
-                          else SetBanner(L"Sem arquivos em LocalState. Aperte [X] ou envie via Portal.");
+                          else SetBanner(L"Sem arquivos em LocalState. Aperte [X] para enviar .zip/ROM.");
                       }
                       if (wasPressed(GamepadButtons::Y)) {
                           ScanLocalFiles();
@@ -709,7 +792,6 @@ jobs:
                   m_d2dContext->BeginDraw();
                   m_d2dContext->Clear(D2D1::ColorF(0.05f, 0.07f, 0.11f));
 
-                  // Cabecalho superior limpo (sem sobreposicao)
                   DrawRoundedBox(36, 24, 1848, 74, m_brushPanel.Get(), 10.0f);
                   DrawRoundedBox(36, 24, 10, 74, m_brushGold.Get(), 4.0f);
                   std::wstring title = L"ZELDA OoT REMAKE | SERIES S";
@@ -726,7 +808,6 @@ jobs:
                   unsigned long long limitMB = GetReportedLimitMB();
                   try { usedMB = MB(winrt::Windows::System::MemoryManager::AppMemoryUsage()); } catch (...) {}
 
-                  // Barra de status + RAM (sem quebra de linha)
                   DrawRoundedBox(36, 110, 1848, 52, m_brushPanel.Get(), 8.0f);
                   std::wstring bannerCopy;
                   std::vector<FileEntry> pkgsCopy, addonsCopy;
@@ -757,16 +838,16 @@ jobs:
 
                   if (g_activeTab == 0) {
                       DrawRoundedBox(36, 178, 860, 864, m_brushPanel.Get(), 10.0f);
-                      std::wstring leftHdr = L"PACOTES DO REMAKE  |  [A] Validar  [X] Buscar  [Y] Atualizar";
+                      std::wstring leftHdr = L"PACOTES / ROMS (.ZIP)  |  [A] Validar  [X] Buscar  [Y] Atualizar";
                       m_d2dContext->DrawText(leftHdr.c_str(), (UINT32)leftHdr.size(), m_subFmt.Get(), D2D1::RectF(60, 198, 875, 228), m_brushText.Get());
 
                       if (pkgsCopy.empty()) {
-                          std::wstring guide = L"Nenhum pacote encontrado em LocalState.\n\n"
+                          std::wstring guide = L"Nenhum pacote ou .zip encontrado em LocalState.\n\n"
                                                L"Como adicionar:\n"
-                                               L"  [X] Abrir seletor de arquivos (USB / HD)\n"
+                                               L"  [X] Enviar .zip ou ROM direto (sem extrair no PC)\n"
                                                L"  [Y] Atualizar apos enviar via Device Portal\n\n"
-                                               L"Formatos: .pak, .bin, .dat, .otr, .o2r, .nsp, .xci, .iso\n"
-                                               L"Addons: .zip e .patch em LocalState\\Addons";
+                                               L"Formatos: .zip, .pak, .bin, .dat, .otr, .o2r, .nsp, .xci, .iso\n"
+                                               L"Addons: .patch em LocalState\\Addons";
                           m_d2dContext->DrawText(guide.c_str(), (UINT32)guide.size(), m_bodyFmt.Get(), D2D1::RectF(60, 255, 865, 560), m_brushMuted.Get());
                       } else {
                           float y = 250.0f;
@@ -774,13 +855,12 @@ jobs:
                               bool sel = ((int)i == selPkgCopy);
                               DrawRoundedBox(56, y, 820, 48, sel ? m_brushAccent.Get() : m_brushCard.Get(), 8.0f);
                               wchar_t row[256];
-                              swprintf_s(row, L"%s %ls (%.1f MB)", sel ? L">" : L" ", pkgsCopy[i].name.c_str(), pkgsCopy[i].sizeBytes / (1024.0 * 1024.0));
+                              swprintf_s(row, L"%s %s %ls (%.1f MB)", sel ? L">" : L" ", pkgsCopy[i].isZipRom ? L"[ZIP]" : L"[ROM]", pkgsCopy[i].name.c_str(), pkgsCopy[i].sizeBytes / (1024.0 * 1024.0));
                               m_d2dContext->DrawText(row, (UINT32)wcslen(row), m_bodyFmt.Get(), D2D1::RectF(72, y + 14, 860, y + 40), m_brushText.Get());
                               y += 56.0f;
                           }
                       }
 
-                      // Cartao Perfil Ativo (conteudo bem abaixo do cabecalho)
                       DrawRoundedBox(916, 178, 968, 330, m_brushPanel.Get(), 10.0f);
                       std::wstring infoHdr = L"PERFIL ATIVO  |  OCARINA OF TIME (SERIES S)";
                       m_d2dContext->DrawText(infoHdr.c_str(), (UINT32)infoHdr.size(), m_subFmt.Get(), D2D1::RectF(940, 198, 1855, 228), m_brushGold.Get());
@@ -789,15 +869,19 @@ jobs:
                       GetTargetResolution(targetW, targetH);
                       const wchar_t* fpsNames[3] = { L"30 FPS", L"60 FPS", L"120 FPS" };
 
+                      unsigned long long freeBytes = 0;
+                      unsigned long long freeMB = 0;
+                      if (GetFreeSpaceBytesForPath(GetLocalPath(), freeBytes)) freeMB = MB(freeBytes);
+
                       wchar_t statusTxt[512];
                       swprintf_s(statusTxt,
                                  L"Pacote:     %ls (%llu MB)\n"
                                  L"Perfil:     %u x %u @ %ls\n"
-                                 L"Orcamento:  %llu MB seguros (Limite: %llu MB)\n"
+                                 L"Espaco:     %llu MB livres | RAM segura: %llu MB\n"
                                  L"Addons:     %zu arquivo(s) em LocalState\\Addons",
                                  loadedNameCopy.c_str(), loadedMBcopy,
                                  targetW, targetH, fpsNames[g_cfg.fpsIndex],
-                                 GetSafeMemoryBudgetMB(), limitMB,
+                                 freeMB, GetSafeMemoryBudgetMB(),
                                  addonsCopy.size());
                       m_d2dContext->DrawText(statusTxt, (UINT32)wcslen(statusTxt), m_bodyFmt.Get(), D2D1::RectF(940, 248, 1855, 410), m_brushText.Get());
 
@@ -811,7 +895,6 @@ jobs:
                           }
                       }
 
-                      // Log de diagnostico
                       DrawRoundedBox(916, 526, 968, 516, m_brushPanel.Get(), 10.0f);
                       std::wstring logHdr = L"LOG DE DIAGNOSTICO";
                       m_d2dContext->DrawText(logHdr.c_str(), (UINT32)logHdr.size(), m_subFmt.Get(), D2D1::RectF(940, 544, 1855, 574), m_brushText.Get());
